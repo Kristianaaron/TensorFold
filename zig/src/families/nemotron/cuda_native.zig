@@ -1,5 +1,6 @@
 //! Nemotron's CUDA engine, MTP head and lane backend behind the native family interface.
 const std = @import("std");
+const builtin = @import("builtin");
 const platform = @import("sys");
 const cuda = @import("cuda");
 const lanes = @import("lanes");
@@ -11,6 +12,8 @@ const lone = @import("cuda_lone.zig");
 const reuse = @import("cuda_reuse.zig");
 const pages_mod = @import("cuda_pages.zig");
 const kv = @import("core").kv_pool;
+const ck = core.checkpoint;
+const st = core.safetensors;
 
 pub const snap_bytes = reuse.bytes;
 pub const snap_save = reuse.save;
@@ -80,13 +83,215 @@ pub fn benchmark(p: *anyopaque) struct { ranks: ?u32, group: ?[]const u8 } {
 pub fn attach(p: *anyopaque, streams: u32, pages: usize) !void {
     const own: *Owned = @ptrCast(@alignCast(p));
     own.pages = try pages_mod.Pages.init(own.gpa, own.e, streams, pages);
+    own.e.free_after_attach = engine.freeBytes(own.e, "after attach");
     own.lanes.pages = own.pages;
     own.lanes.paged_only = paging() == .all and streams > 0; // --parallel 1 has no paged stream: its own serves
+    memoryParts(own, streams, pages);
+    try checkFloor(own);
+}
+
+const MemoryParts = struct {
+    device_total: u64,
+    free_before_load: u64,
+    free_after_load: u64,
+    free_after_open: u64,
+    free_after_attach: u64,
+    backbone: u64,
+    experts: u64,
+    mtp: u64,
+    draft_head: u64,
+    exl3_scratch: u64,
+    kv_pool: u64,
+    kv_pages: usize,
+    page_bytes: u64,
+    page_tokens: u32,
+    streams: u32,
+    stream_fixed: u64,
+    engine_own_window: u64,
+    context: usize,
+};
+
+pub const Floor = struct { avail: u64, free: u64 };
+pub const MemReading = struct { avail: u64, free: u64 };
+
+pub fn floorSetting(raw: ?[]const u8) !?Floor {
+    const value = raw orelse return .{ .avail = 3 << 30, .free = 2 << 30 };
+    if (std.mem.eql(u8, value, "0")) return null;
+    var parts = std.mem.splitScalar(u8, value, ',');
+    const avail_text = parts.next() orelse return invalidMemFloor(value);
+    const free_text = parts.next() orelse return invalidMemFloor(value);
+    if (parts.next() != null) return invalidMemFloor(value);
+    if (!decimalGiB(avail_text) or !decimalGiB(free_text)) return invalidMemFloor(value);
+    const avail_gib = std.fmt.parseFloat(f64, avail_text) catch return invalidMemFloor(value);
+    const free_gib = std.fmt.parseFloat(f64, free_text) catch return invalidMemFloor(value);
+    const max_gib = @as(f64, @floatFromInt(std.math.maxInt(u64))) / @as(f64, 1 << 30);
+    if (!std.math.isFinite(avail_gib) or !std.math.isFinite(free_gib) or avail_gib < 0 or free_gib < 0 or avail_gib >= max_gib or free_gib >= max_gib) return invalidMemFloor(value);
+    return .{ .avail = @intFromFloat(avail_gib * @as(f64, 1 << 30)), .free = @intFromFloat(free_gib * @as(f64, 1 << 30)) };
+}
+
+fn decimalGiB(text: []const u8) bool {
+    if (text.len == 0) return false;
+    var dot = false;
+    var digit = false;
+    for (text) |byte| {
+        if (byte >= '0' and byte <= '9') {
+            digit = true;
+        } else if (byte == '.' and !dot) {
+            dot = true;
+        } else return false;
+    }
+    return digit and text[0] != '.' and text[text.len - 1] != '.';
+}
+
+fn invalidMemFloor(value: []const u8) error{InvalidMemFloor} {
+    var buf: [264]u8 = undefined;
+    if (!builtin.is_test) std.log.err("TF_NEMOTRON_MEM_FLOOR must be 0 or non-negative GiB values A,F, got {s}", .{shown(&buf, value)});
+    return error.InvalidMemFloor;
+}
+
+pub fn parseMemReading(text: []const u8) ?MemReading {
+    var avail: ?u64 = null;
+    var free: ?u64 = null;
+    var rows = std.mem.tokenizeScalar(u8, text, '\n');
+    while (rows.next()) |row| {
+        var words = std.mem.tokenizeAny(u8, row, ": \t");
+        const key = words.next() orelse continue;
+        const is_avail = std.mem.eql(u8, key, "MemAvailable");
+        if (!is_avail and !std.mem.eql(u8, key, "MemFree")) continue;
+        const kib = std.fmt.parseInt(u64, words.next() orelse return null, 10) catch return null;
+        if (!std.mem.eql(u8, words.next() orelse return null, "kB") or words.next() != null) return null;
+        const bytes = std.math.mul(u64, kib, 1024) catch return null;
+        if (is_avail) {
+            if (avail != null) return null;
+            avail = bytes;
+        } else {
+            if (free != null) return null;
+            free = bytes;
+        }
+    }
+    return .{ .avail = avail orelse return null, .free = free orelse return null };
+}
+
+/// A /proc file's text, streamed: procfs reports size 0.
+fn procText(a: std.mem.Allocator, io: std.Io, path: []const u8) ?[]u8 {
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var r = file.readerStreaming(io, &buf);
+    return r.interface.allocRemaining(a, .limited(1 << 20)) catch null;
+}
+
+const default_proc_text = procText;
+/// The OS's /proc reader, as the floor checks take it; a fixture supplies its own.
+const FloorHost = struct {
+    pub const procText = default_proc_text;
+};
+
+fn readMemFor(comptime Host: type, a: std.mem.Allocator, io: std.Io) ?MemReading {
+    const text = Host.procText(a, io, "/proc/meminfo") orelse return null;
+    defer a.free(text);
+    return parseMemReading(text);
+}
+
+fn readMem(a: std.mem.Allocator, io: std.Io) ?MemReading {
+    return readMemFor(FloorHost, a, io);
+}
+
+const meminfo_unreadable = "nemotron memory floor: cannot read /proc/meminfo; refusing (TF_NEMOTRON_MEM_FLOOR=0 turns it off)";
+
+/// The runtime floor: fail-closed at start-up, then checked before admitting a request. While
+/// other streams run, a request below the floor is deferred. An idle engine admits the head
+/// request: the pool is preallocated, so that request adds no large allocation.
+fn checkFloor(own: *Owned) !void {
+    return checkFloorFor(FloorHost, own.gpa, own.io, own.floor);
+}
+
+/// The floor check with its /proc reader supplied by a fixture.
+pub fn checkFloorFor(comptime Host: type, a: std.mem.Allocator, io: std.Io, floor: ?Floor) !void {
+    const need = floor orelse return;
+    const reading = readMemFor(Host, a, io) orelse {
+        if (!builtin.is_test) std.log.err(meminfo_unreadable, .{});
+        return error.MemoryFloor;
+    };
+    if (reading.avail < need.avail or reading.free < need.free) {
+        logStartupFloor(reading, need);
+        return error.MemoryFloor;
+    }
+}
+
+fn logStartupFloor(reading: MemReading, floor: Floor) void {
+    if (!builtin.is_test) std.log.err("nemotron memory floor: MemAvailable {d:.2} GiB, MemFree {d:.2} GiB; the floor is {d:.2} / {d:.2} GiB", .{ @as(f64, @floatFromInt(reading.avail)) / @as(f64, 1 << 30), @as(f64, @floatFromInt(reading.free)) / @as(f64, 1 << 30), @as(f64, @floatFromInt(floor.avail)) / @as(f64, 1 << 30), @as(f64, @floatFromInt(floor.free)) / @as(f64, 1 << 30) });
+}
+
+fn logFloorBlocked(own: *Owned, floor: Floor, reading: ?MemReading) void {
+    const now: i128 = @intCast(std.Io.Clock.awake.now(own.io).toNanoseconds());
+    if (own.mem_warned_at) |last| if (now - last < 10 * std.time.ns_per_s) return;
+    own.mem_warned_at = now;
+    const r = reading orelse {
+        std.log.warn(meminfo_unreadable, .{});
+        return;
+    };
+    std.log.warn("nemotron memory floor: MemAvailable {d:.2} GiB, MemFree {d:.2} GiB; the floor is {d:.2} / {d:.2} GiB", .{ @as(f64, @floatFromInt(r.avail)) / @as(f64, 1 << 30), @as(f64, @floatFromInt(r.free)) / @as(f64, 1 << 30), @as(f64, @floatFromInt(floor.avail)) / @as(f64, 1 << 30), @as(f64, @floatFromInt(floor.free)) / @as(f64, 1 << 30) });
+}
+
+fn memoryPartsJson(gpa: std.mem.Allocator, report: MemoryParts) ![]u8 {
+    return std.json.Stringify.valueAlloc(gpa, report, .{});
+}
+
+fn memoryParts(own: *Owned, streams: u32, pages: usize) void {
+    memoryPartsInner(own, streams, pages) catch |err| {
+        if (!builtin.is_test) std.log.err("nemotron memory parts: {s}", .{@errorName(err)});
+    };
+}
+
+fn memoryPartsInner(own: *Owned, streams: u32, pages: usize) !void {
+    const e = own.e;
+    const page_bytes = e.pageBytes();
+    const page_layout = pages_mod.layout(e);
+    const scratch = try state.exl3ScratchBytes(e.c);
+    const report: MemoryParts = .{
+        .device_total = e.device_total,
+        .free_before_load = e.free_before_load,
+        .free_after_load = e.free_after_load,
+        .free_after_open = e.free_after_open,
+        .free_after_attach = e.free_after_attach,
+        .backbone = e.w.backbone_bytes,
+        .experts = e.w.experts_bytes,
+        .mtp = e.w.mtp_bytes,
+        .draft_head = e.w.draft_head_bytes,
+        .exl3_scratch = @intCast(scratch),
+        .kv_pool = @as(u64, @intCast(pages)) * page_bytes,
+        .kv_pages = pages,
+        .page_bytes = page_bytes,
+        .page_tokens = @as(u32, state.chunk_keys),
+        .streams = streams + 1,
+        .stream_fixed = @as(u64, @intCast(page_layout.fixed_bytes)) * @as(u64, streams),
+        .engine_own_window = if (own.lanes.paged_only) 0 else @as(u64, @intCast(e.seqBytes())),
+        .context = e.context,
+    };
+    const json = try memoryPartsJson(own.gpa, report);
+    defer own.gpa.free(json);
+    std.log.info("nemotron memory parts {s}", .{json});
 }
 
 /// Whether a request's caches fit now (the lane host's admission, on its engine thread).
 pub fn fits(p: *anyopaque, prompt: u32, max_tokens: u32) bool {
     const own: *Owned = @ptrCast(@alignCast(p));
+    if (own.floor) |floor| {
+        const now: i128 = @intCast(std.Io.Clock.awake.now(own.io).toNanoseconds());
+        if (own.mem_checked_at == null or now - own.mem_checked_at.? >= 500 * std.time.ns_per_ms) {
+            own.mem_checked_at = now;
+            own.mem_reading = readMem(own.gpa, own.io);
+        }
+        const reading = own.mem_reading orelse {
+            logFloorBlocked(own, floor, null);
+            return false;
+        };
+        if (reading.avail < floor.avail or reading.free < floor.free) {
+            logFloorBlocked(own, floor, reading);
+            return false;
+        }
+    }
     return own.lanes.fits(prompt, max_tokens);
 }
 
@@ -106,7 +311,23 @@ pub fn plainShared(arena: std.mem.Allocator, io: std.Io, dir: []const u8) !?[]co
     return core.shard_edit.plainShared(arena, io, dir);
 }
 
-const Owned = struct { gpa: std.mem.Allocator, e: *engine.Engine, head: ?*Head, lanes: Lanes, target: reuse.Target, carve: ?*cuda.Carveout, living: ?@import("cuda_sites.zig").Sites = null, taps: [1]u32 = undefined, pages: ?*pages_mod.Pages = null };
+const Owned = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    e: *engine.Engine,
+    head: ?*Head,
+    lanes: Lanes,
+    target: reuse.Target,
+    carve: ?*cuda.Carveout,
+    living: ?@import("cuda_sites.zig").Sites = null,
+    taps: [1]u32 = undefined,
+    pages: ?*pages_mod.Pages = null,
+    pool_tokens: usize = 0,
+    floor: ?Floor = null,
+    mem_checked_at: ?i128 = null,
+    mem_reading: ?MemReading = null,
+    mem_warned_at: ?i128 = null,
+};
 
 /// Own-sequence graphs support both draw modes; drafting also captures the head.
 pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kernels: ?[]const u8, o: Options) !Loaded {
@@ -118,6 +339,20 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         };
         std.process.exit(0);
     };
+    const pool_tokens = try parsePoolTokens(core.profile.get(.TF_NEMOTRON_KV_POOL_TOKENS));
+    const mem_floor = core.profile.get(.TF_NEMOTRON_MEM_FLOOR);
+    const integrated = (try ctx.attribute(.integrated)) != 0;
+    const floor = if (builtin.os.tag != .linux) nonlinux: {
+        std.log.info("TF_NEMOTRON_MEM_FLOOR reads /proc/meminfo, so it is Linux-only; the floor is off", .{});
+        break :nonlinux null;
+    } else if (!integrated) discrete: {
+        if (mem_floor != null) std.log.info("TF_NEMOTRON_MEM_FLOOR applies to unified memory only", .{});
+        break :discrete null;
+    } else try floorSetting(mem_floor);
+    if (poolCapRefusal(pool_tokens, o.slide, kernels != null, paging())) |why| {
+        std.log.err("TF_NEMOTRON_KV_POOL_TOKENS is unsupported with {s}", .{why});
+        return error.KvPoolUnsupported;
+    }
     const carve = try openCarveout(gpa, ctx);
     errdefer if (carve) |c| closeCarveout(gpa, c);
     const e = try engine.Engine.init(gpa, io, ctx, dir, kernels, .{ .context = o.context, .mtp = o.drafts, .graphs = true, .sampling = null, .segments = o.segments, .carveout = carve, .slide = o.slide, .vision = o.vision, .precision = o.precision });
@@ -137,7 +372,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     e.snap_host = false; // states on the device until the native host places them (snap_place)
     const own = try gpa.create(Owned);
     errdefer gpa.destroy(own);
-    own.* = .{ .gpa = gpa, .e = e, .head = head, .lanes = try Lanes.init(gpa, e, head), .target = .{ .e = e, .head = head }, .carve = carve };
+    own.* = .{ .gpa = gpa, .io = io, .e = e, .head = head, .lanes = try Lanes.init(gpa, e, head), .target = .{ .e = e, .head = head }, .carve = carve, .pool_tokens = pool_tokens, .floor = floor };
     errdefer own.lanes.deinit();
     own.lanes.copy_drafts = o.drafts;
     own.lanes.mtp_drafts = o.mtp_drafts;
@@ -146,6 +381,13 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     errdefer if (own.living) |*s| s.deinit();
     try own.lanes.measure(io, dir);
     own.taps = .{@import("cuda_lanes.zig").finalTap(e.c)};
+    e.free_after_open = engine.freeBytes(e, "after open");
+    try checkFloor(own);
+    const layout = if (o.slide or e.k.triton != null or (paging() == .off and pool_tokens == 0)) null else pages_mod.layout(e);
+    if (layout == null) {
+        e.free_after_attach = e.free_after_open; // no pool attached
+        memoryParts(own, 0, 0);
+    }
     return .{
         .backend = own.lanes.backend(),
         .facts = own.lanes.facts(),
@@ -160,7 +402,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         .vision = e.vision,
         .taps = &own.taps,
         .host_snaps = e.k.discrete, // a card with its own memory may keep prompt states in the host's (GB10 shares one)
-        .layout = if (o.slide or e.k.triton != null or paging() == .off) null else pages_mod.layout(e), // our glue pages; the learner reads windows
+        .layout = layout,
         .snap_bytes = reuse.mambaBytes(e.c),
     };
 }
@@ -188,6 +430,12 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.PrecisionNotBuilt => "--precision checkpoint: NVIDIA's FP4 and FP8 math is built for Nemotron 3.5 Super VL's NVFP4 checkpoint so far; serve this one with --precision full",
         error.DraftsPastWindow => std.fmt.comptimePrint("--mtp-drafts: this checkpoint verifies windows of {d} rows, so a round drafts {d} at most; serve it with --mtp-drafts {d} or fewer", .{ narrow, narrow - 1, narrow - 1 }),
         error.CheckpointMathNeedsBlackwell => "--precision checkpoint: NVIDIA's FP4 math runs on Blackwell (compute capability 12.x); serve with --precision full",
+        error.Exl3PackBinding => "TF_NEMOTRON_EXL3_PACK: this pack was written for another backbone's routers; use the pack written for this checkpoint",
+        error.BadPack => "TF_NEMOTRON_EXL3_PACK: the pack's exl3_experts.json, index or tensors do not match this checkpoint's EXL3 format",
+        error.KvPoolUnsupported => "TF_NEMOTRON_KV_POOL_TOKENS cannot be set with --slide, captured glue kernels or TF_KV_PAGES=0",
+        error.InvalidKvPoolTokens => "TF_NEMOTRON_KV_POOL_TOKENS must be a non-negative integer of at most 12 digits",
+        error.InvalidMemFloor => "TF_NEMOTRON_MEM_FLOOR must be 0 or non-negative GiB values A,F",
+        error.MemoryFloor => "the host's MemAvailable or MemFree is below TF_NEMOTRON_MEM_FLOOR",
         else => null,
     };
 }
@@ -234,6 +482,127 @@ fn pagingOf(raw: ?[]const u8) Paging {
     return if (std.mem.eql(u8, v, "0")) .off else if (std.mem.eql(u8, v, "all")) .all else .on;
 }
 
+/// Accepts only ASCII digits, at most 12: unset and `0` mean no pool cap, and N asks the planner for ceil(N / 512) pages.
+fn parsePoolTokens(raw: ?[]const u8) !usize {
+    const text = raw orelse return 0;
+    if (text.len == 0 or text.len > 12) return invalidPoolTokens(text);
+    for (text) |byte| {
+        if (byte < '0' or byte > '9') return invalidPoolTokens(text);
+    }
+    return std.fmt.parseInt(usize, text, 10) catch return invalidPoolTokens(text);
+}
+
+fn invalidPoolTokens(text: []const u8) error{InvalidKvPoolTokens} {
+    var buf: [264]u8 = undefined;
+    std.log.warn("TF_NEMOTRON_KV_POOL_TOKENS must be a non-negative integer of at most 12 digits, got {s}", .{shown(&buf, text)});
+    return error.InvalidKvPoolTokens;
+}
+
+/// The same bounded escaping the profile line uses: 64 bytes at most, controls as \xNN, then "...".
+fn shown(buf: []u8, raw: []const u8) []const u8 {
+    const limit = @min(raw.len, 64);
+    var n: usize = 0;
+    for (raw[0..limit]) |byte| {
+        if (byte < 0x20 or byte > 0x7e) {
+            if (n + 4 > buf.len) break;
+            const hex = "0123456789abcdef";
+            buf[n] = '\\';
+            buf[n + 1] = 'x';
+            buf[n + 2] = hex[byte >> 4];
+            buf[n + 3] = hex[byte & 0xf];
+            n += 4;
+        } else {
+            if (n + 1 > buf.len) break;
+            buf[n] = byte;
+            n += 1;
+        }
+    }
+    if (raw.len > limit and n + 3 <= buf.len) {
+        @memcpy(buf[n..][0..3], "...");
+        n += 3;
+    }
+    return buf[0..n];
+}
+
+fn pageCount(tokens: usize) usize {
+    return tokens / state.chunk_keys + @intFromBool(tokens % state.chunk_keys != 0);
+}
+
+/// The pool's page cap from the tokens `open` parsed once: unset or 0 gives 0 (no cap), N gives ceil(N / 512) pages.
+pub fn poolPageCap(p: *anyopaque) !u64 {
+    const own: *Owned = @ptrCast(@alignCast(p));
+    return @intCast(pageCount(own.pool_tokens));
+}
+
+/// The profile override this engine detected without the environment (null: none).
+pub fn detectedProfile(p: *anyopaque) ?core.profile.Detected {
+    const own: *Owned = @ptrCast(@alignCast(p));
+    if (own.e.exl3_pack_owned == null) return null;
+    return .{ .name = "TF_NEMOTRON_EXL3_PACK", .value = "detected", .class = .arithmetic, .source = "model dir" };
+}
+
+/// Why the cap cannot work with this open (null: it can): sliding weights, captured glue or no pages at all.
+fn poolCapRefusal(tokens: usize, slide_on: bool, captured: bool, mode: Paging) ?[]const u8 {
+    if (tokens == 0) return null;
+    if (slide_on) return "--slide";
+    if (captured) return "captured glue kernels";
+    if (mode == .off) return "TF_KV_PAGES=0";
+    return null;
+}
+
+test "Nemotron pool tokens: empty, -1, overflow, 1_000, +5, 0 and 524288" {
+    try std.testing.expectEqual(@as(usize, 0), try parsePoolTokens(null));
+    for ([_][]const u8{ "", "-1", "9999999999999", "1_000", "+5" }) |raw|
+        try std.testing.expectError(error.InvalidKvPoolTokens, parsePoolTokens(raw));
+    try std.testing.expectEqual(@as(usize, 0), try parsePoolTokens("0"));
+    try std.testing.expectEqual(@as(usize, 524288), try parsePoolTokens("524288"));
+}
+
+test "Nemotron pool cap refuses slide, captured glue and TF_KV_PAGES=0" {
+    try std.testing.expect(poolCapRefusal(0, true, true, .off) == null);
+    try std.testing.expectEqualStrings("--slide", poolCapRefusal(1, true, false, .on).?);
+    try std.testing.expectEqualStrings("captured glue kernels", poolCapRefusal(1, false, true, .on).?);
+    try std.testing.expectEqualStrings("TF_KV_PAGES=0", poolCapRefusal(1, false, false, .off).?);
+    try std.testing.expect(poolCapRefusal(1, false, false, .all) == null);
+}
+
+test "Nemotron memory parts JSON shape" {
+    const report: MemoryParts = .{
+        .device_total = 1,
+        .free_before_load = 2,
+        .free_after_load = 3,
+        .free_after_open = 4,
+        .free_after_attach = 5,
+        .backbone = 5,
+        .experts = 6,
+        .mtp = 7,
+        .draft_head = 8,
+        .exl3_scratch = 9,
+        .kv_pool = 10,
+        .kv_pages = 11,
+        .page_bytes = 12,
+        .page_tokens = 13,
+        .streams = 14,
+        .stream_fixed = 15,
+        .engine_own_window = 16,
+        .context = 17,
+    };
+    const json = try memoryPartsJson(std.testing.allocator, report);
+    defer std.testing.allocator.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    const keys = [_][]const u8{
+        "device_total",   "free_before_load", "free_after_load", "free_after_open", "free_after_attach", "backbone", "experts",
+        "mtp",            "draft_head",       "exl3_scratch",    "kv_pool",            "kv_pages",   "page_bytes",
+        "page_tokens",    "streams",          "stream_fixed",    "engine_own_window",  "context",
+    };
+    for (keys) |key| {
+        const value = obj.get(key) orelse return error.MissingMemoryPart;
+        try std.testing.expect(value == .integer);
+    }
+}
+
 test "Nemotron paging: raw values preserve the original default-on expression" {
     const values = [_]?[]const u8{ null, "", "0", "all", "on", "off", "auto", "1", "00", "+0", "false", "ALL", " all ", "0\n", "-1", "256" };
     for (values) |raw| {
@@ -260,5 +629,138 @@ fn env(name: [:0]const u8) ?[]const u8 {
 
 /// The tensors this family loads; the early check uses the same vision switch as open().
 pub fn tensorWeightBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8, vision_on: bool) !u64 {
-    return @import("core").checkpoint_weights.count(a, io, dir, vision_on);
+    return weightBytesWith(a, io, dir, vision_on, core.profile.get(.TF_NEMOTRON_EXL3_PACK));
+}
+
+/// The weight bytes a profile value selects; a test passes it in so the environment cannot change the answer.
+pub fn weightBytesWith(a: std.mem.Allocator, io: std.Io, dir: []const u8, vision_on: bool, raw: ?[]const u8) !u64 {
+    const total = try core.checkpoint_weights.count(a, io, dir, vision_on);
+    var bytes = total;
+    switch (engine.packSetting(raw)) {
+        .off => bytes = total,
+        .path => |pack_dir| {
+            bytes = try packBytesWith(a, io, dir, pack_dir, total);
+        },
+        .detect => {
+            const detected = try detectedPackDir(a, io, dir);
+            defer if (detected) |pack_dir| a.free(pack_dir);
+            if (detected) |pack_dir| {
+                bytes = try packBytesWith(a, io, dir, pack_dir, total);
+            } else {
+                bytes = total;
+            }
+        },
+    }
+    return bytes;
+}
+
+/// The detected pack directory, without the profile log `resolveExl3Pack` writes; owned by the caller.
+fn detectedPackDir(a: std.mem.Allocator, io: std.Io, dir: []const u8) !?[]u8 {
+    const pack_dir = try std.fs.path.join(a, &.{ dir, "experts" });
+    errdefer a.free(pack_dir);
+    const meta_path = try std.fs.path.join(a, &.{ pack_dir, "exl3_experts.json" });
+    defer a.free(meta_path);
+    const stat = std.Io.Dir.cwd().statFile(io, meta_path, .{ .follow_symlinks = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => {
+            a.free(pack_dir);
+            return null;
+        },
+        else => return err,
+    };
+    if (stat.kind != .file) {
+        a.free(pack_dir);
+        return null;
+    }
+    return pack_dir;
+}
+
+fn packBytesWith(a: std.mem.Allocator, io: std.Io, dir: []const u8, pack_dir: []const u8, total: u64) !u64 {
+    var bytes = total;
+    bytes = std.math.sub(u64, bytes, try skippedBytes(a, io, dir)) catch return error.InvalidWeightMap;
+    bytes = try std.math.add(u64, bytes, try packBytes(a, io, pack_dir));
+    bytes = try std.math.add(u64, bytes, try mtpBytes(a, io, dir, pack_dir));
+    return bytes;
+}
+
+fn addHeaderBytes(total: *u64, header: st.Metadata, predicate: *const fn ([]const u8) bool) !void {
+    for (header.names.keys(), header.names.values()) |name, entry| {
+        if (!predicate(name)) continue;
+        total.* = try std.math.add(u64, total.*, entry.end - entry.begin);
+    }
+}
+
+fn skipPackTensor(name: []const u8) bool {
+    return std.mem.indexOf(u8, name, ".mixer.shared_experts.") != null or std.mem.indexOf(u8, name, ".mixer.switch_mlp.") != null;
+}
+
+fn notMul1(name: []const u8) bool {
+    return !std.mem.endsWith(u8, name, ".mul1");
+}
+
+pub fn skippedBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8) !u64 {
+    const paths = try ck.shardFiles(a, io, dir);
+    defer ck.freeShardFiles(a, paths);
+    var total: u64 = 0;
+    for (paths) |path| {
+        var header = try st.Metadata.read(a, io, path);
+        defer header.deinit();
+        try addHeaderBytes(&total, header, skipPackTensor);
+    }
+    return total;
+}
+
+pub fn packBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8) !u64 {
+    const index_path = try std.fs.path.join(a, &.{ dir, "experts.safetensors.index.json" });
+    defer a.free(index_path);
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, index_path, a, .limited(1 << 26));
+    defer a.free(text);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, text, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidWeightMap;
+    const map_value = parsed.value.object.get("weight_map") orelse return error.InvalidWeightMap;
+    if (map_value != .object) return error.InvalidWeightMap;
+    var files: std.StringHashMapUnmanaged(void) = .empty;
+    defer files.deinit(a);
+    var iter = map_value.object.iterator();
+    while (iter.next()) |entry| {
+        if (entry.value_ptr.* != .string) return error.InvalidWeightMap;
+        try files.put(a, entry.value_ptr.string, {});
+    }
+    var total: u64 = 0;
+    var file_iter = files.iterator();
+    while (file_iter.next()) |file| {
+        const path = try std.fs.path.join(a, &.{ dir, file.key_ptr.* });
+        defer a.free(path);
+        var header = try st.Metadata.read(a, io, path);
+        defer header.deinit();
+        try addHeaderBytes(&total, header, notMul1);
+    }
+    return total;
+}
+
+fn mtpBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8, pack_dir: []const u8) !u64 {
+    const path = try std.fs.path.join(a, &.{ dir, "mtp-4bit.safetensors" });
+    defer a.free(path);
+    _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return 0,
+        else => return err,
+    };
+    var skip_switch = false;
+    const meta_path = try std.fs.path.join(a, &.{ pack_dir, "exl3_experts.json" });
+    defer a.free(meta_path);
+    const meta_text = try std.Io.Dir.cwd().readFileAlloc(io, meta_path, a, .limited(1 << 26));
+    defer a.free(meta_text);
+    const meta_json = try std.json.parseFromSlice(std.json.Value, a, meta_text, .{});
+    defer meta_json.deinit();
+    const layers = if (meta_json.value == .object) meta_json.value.object.get("mtp_layers") else null;
+    skip_switch = layers != null and layers.? == .array and layers.?.array.items.len == 1 and layers.?.array.items[0] == .integer and layers.?.array.items[0].integer == 1;
+    var header = try st.Metadata.read(a, io, path);
+    defer header.deinit();
+    var total: u64 = 0;
+    for (header.names.keys(), header.names.values()) |name, entry| {
+        if (skip_switch and std.mem.indexOf(u8, name, "layers.1.mixer.switch_mlp.") != null) continue;
+        if (skip_switch and std.mem.startsWith(u8, name, "layers.1.mixer.") and skipPackTensor(name)) continue;
+        total = try std.math.add(u64, total, entry.end - entry.begin);
+    }
+    return total;
 }

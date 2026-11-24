@@ -477,6 +477,48 @@ fn attentionPaths(r: *Rig) !void {
     }
 }
 
+fn attentionSixteenSegs(r: *Rig) !void {
+    const streams = 16;
+    const kvd = at.kv_heads * at.dim;
+    const qd = at.heads * at.dim;
+    const q = try r.a.alloc(u16, streams * at.nqkv);
+    for (0..streams) |k| {
+        const row = try r.bfs(at.nqkv, 1.0);
+        @memcpy(q[k * at.nqkv ..][0..at.nqkv], row);
+    }
+    const qkvd = try r.dev(u16, q);
+    const Alone = struct { kc: u64, vc: u64, out: u64, xs: u64, keys: usize };
+    var alone: [streams]Alone = undefined;
+    var segs: [streams]glue.AttnSeg = undefined;
+    for (0..streams) |k| {
+        const pos = k;
+        const kc = try r.bfs((pos + 1) * kvd, 1.0);
+        const vc = try r.bfs((pos + 1) * kvd, 1.0);
+        const kcd = try r.dev(u16, kc);
+        const vcd = try r.dev(u16, vc);
+        const shared_kc = try r.dev(u16, kc);
+        const shared_vc = try r.dev(u16, vc);
+        const meta = try r.dev(i32, &.{ @intCast(pos), 0, 0, 0 });
+        const qa = try r.dev(u16, q[k * at.nqkv ..][0..at.nqkv]);
+        const out = try r.zeros(u16, qd);
+        const xs = try r.zeros(f32, qd / 64);
+        try r.g().kvWrite(qa, kcd, vcd, meta, 1, ashape());
+        try r.g().attention(qa, kcd, vcd, meta, try r.zeros(f32, at.nch * qd), try r.zeros(f32, at.nch * at.heads), try r.zeros(f32, at.nch * at.heads), out, xs, 1, ashape());
+        alone[k] = .{ .kc = kcd, .vc = vcd, .out = out, .xs = xs, .keys = kc.len };
+        segs[k] = .{ .kc = shared_kc, .vc = shared_vc, .meta = meta, .row0 = k, .rows = 1 };
+    }
+    try std.testing.expectEqual(@as(usize, streams), glue.max_segs);
+    const out = try r.zeros(u16, streams * qd);
+    const xs = try r.zeros(f32, streams * qd / 64);
+    try r.g().attentionSegs(segs[0..streams], qkvd, try r.zeros(f32, streams * at.nch * qd), try r.zeros(f32, streams * at.nch * at.heads), try r.zeros(f32, streams * at.nch * at.heads), out, xs, ashape());
+    for (alone, segs, 0..) |one, seg, k| {
+        try r.same("16-segment KV key", u16, seg.kc, try r.get(u16, one.kc, one.keys));
+        try r.same("16-segment KV value", u16, seg.vc, try r.get(u16, one.vc, one.keys));
+        try r.same("16-segment attention output", u16, out + k * qd * 2, try r.get(u16, one.out, qd));
+        try r.same("16-segment attention sums", f32, xs + k * (qd / 64) * 4, try r.get(f32, one.xs, qd / 64));
+    }
+}
+
 fn keyed(r: *Rig) !void {
     const rows = 4;
     const count = 28;
@@ -567,6 +609,7 @@ pub fn run(gpu: Gpu) !void {
     for ([_][2]usize{ .{ 0, 16 }, .{ 1000, 16 }, .{ 5000, 3 }, .{ 40000, 2 }, .{ 0, 1 }, .{ 40000, 1 } }) |c| try attention(&r, c[0], c[1]);
     try attentionSegs(&r);
     try attentionPaths(&r);
+    try attentionSixteenSegs(&r);
     try @import("glue_paged_tests.zig").attentionPaged(&r);
     try keyed(&r);
     try latentTopk(&r, latent);

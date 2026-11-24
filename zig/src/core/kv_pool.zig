@@ -70,6 +70,8 @@ pub const Budget = struct {
     kept_ppm: u32 = 0,
     /// --prompt-cache-gib named the cache: it comes before every window but the engine's own, which take the rest.
     asked: bool = false,
+    /// The pool's pages asked for exactly (0: no cap): the plan must afford the floor and this many pages.
+    cap_pages: u64 = 0,
 };
 
 /// The streams served, the cache's slots and copied-KV bytes, and the pages left for the streams.
@@ -80,6 +82,10 @@ pub const Plan = struct {
     pages: usize,
     kept: u64 = 0, // the cache bytes made pages
     taken: u64 = 0, // the cache bytes the windows past the engine's own took before it (0 when it was asked)
+    /// The pages the room holds, before the window bound caps them.
+    room_pages: usize = 0,
+    /// The pages the planned streams can use at their window, before the room caps them (maxInt: no window bound).
+    most_pages: usize = std.math.maxInt(usize),
 };
 
 /// The prompt cache's split: slots for its snapshots, the rest for their copied KV rows (no slot: no cache).
@@ -90,7 +96,7 @@ pub fn split(cache: u64, snap_bytes: u64, named: ?usize) struct { snaps: usize, 
 }
 
 /// The pool as room - engine - (lanes - 1) x fixed - snaps x snap_bytes - copied, a page a stream beside it at least.
-pub fn plan(l: Layout, b: Budget) error{ NoStream, TooMany }!Plan {
+pub fn plan(l: Layout, b: Budget) error{ NoStream, TooMany, PoolCapTooSmall, PoolBelowCap }!Plan {
     const own = ownPages(l, b);
     if (b.engine + own > b.room or b.lanes == 0) return error.NoStream;
     var left = b.room - b.engine - own;
@@ -105,7 +111,24 @@ pub fn plan(l: Layout, b: Budget) error{ NoStream, TooMany }!Plan {
     const c = split(cache - kept, l.snap_bytes, b.snaps);
     left -= c.snaps * l.snap_bytes + c.copied;
     const most: u64 = if (b.window > 0) (fit + @intFromBool(b.engine_paged)) * l.pages(b.window) + fit * l.runPages() + kept / l.pageBytes() else std.math.maxInt(u64);
-    return .{ .lanes = @intCast(1 + fit), .snaps = c.snaps, .copied = c.copied, .pages = @intCast(@min((left + own) / l.pageBytes(), most)), .kept = kept, .taken = taken };
+    const room_pages: u64 = (left + own) / l.pageBytes();
+    var pages: u64 = @min(room_pages, most);
+    if (b.cap_pages > 0) {
+        const minimum = own / l.pageBytes() + extra * @as(u64, 1 + l.runPages()) + kept / l.pageBytes();
+        if (b.cap_pages < minimum) return error.PoolCapTooSmall;
+        if (pages < b.cap_pages) return error.PoolBelowCap;
+        pages = b.cap_pages;
+    }
+    return .{
+        .lanes = @intCast(1 + fit),
+        .snaps = c.snaps,
+        .copied = c.copied,
+        .pages = @intCast(pages),
+        .kept = kept,
+        .taken = taken,
+        .room_pages = @intCast(@min(room_pages, std.math.maxInt(usize))),
+        .most_pages = if (most == std.math.maxInt(u64)) std.math.maxInt(usize) else @intCast(@min(most, std.math.maxInt(usize))),
+    };
 }
 
 /// Whether `b.cache` fits whole in what `plan` leaves it: the room past the engine and a fixed part and page a stream.
@@ -499,4 +522,56 @@ test {
     _ = @import("kv_pool_counts_test.zig");
     _ = @import("kv_pool_walk_test.zig");
     _ = @import("kv_pool_notify_test.zig");
+}
+
+test "a pool cap is the plan's pages; below the floor and above the budget it refuses" {
+    const l: Layout = .{ .fixed_bytes = 0, .token_bytes = 1, .page_tokens = 512, .snap_bytes = 0 };
+    const b: Budget = .{ .room = 1000 * 512, .engine = 0, .lanes = 4 };
+    const p = try plan(l, b);
+    try std.testing.expectEqual(@as(usize, 1000), p.pages);
+    const same = try plan(l, .{ .room = b.room, .engine = 0, .lanes = 4, .cap_pages = @intCast(p.pages) });
+    try std.testing.expectEqual(p.pages, same.pages);
+    try std.testing.expectEqual(p.lanes, same.lanes);
+    try std.testing.expectError(error.PoolCapTooSmall, plan(l, .{ .room = b.room, .engine = 0, .lanes = 4, .cap_pages = 2 }));
+    try std.testing.expectError(error.PoolBelowCap, plan(l, .{ .room = b.room, .engine = 0, .lanes = 4, .cap_pages = 1001 }));
+    const uncapped = try plan(l, .{ .room = b.room, .engine = 0, .lanes = 4, .cap_pages = 0 });
+    try std.testing.expectEqual(p.pages, uncapped.pages);
+}
+
+test "a pool cap below the budget keeps every other planned figure" {
+    const l: Layout = .{ .fixed_bytes = 64, .token_bytes = 1, .page_tokens = 512, .snap_bytes = 512 };
+    const b: Budget = .{ .room = 1000 * 512, .engine = 0, .lanes = 4, .cache = 100 * 512, .snaps = 8 };
+    const uncapped = try plan(l, b);
+    try std.testing.expectEqual(@as(usize, 899), uncapped.pages);
+    try std.testing.expect(uncapped.snaps > 0 and uncapped.copied > 0);
+    const capped = try plan(l, .{ .room = b.room, .engine = 0, .lanes = 4, .cache = b.cache, .snaps = 8, .cap_pages = 500 });
+    try std.testing.expectEqual(@as(usize, 500), capped.pages);
+    try std.testing.expectEqual(uncapped.lanes, capped.lanes);
+    try std.testing.expectEqual(uncapped.snaps, capped.snaps);
+    try std.testing.expectEqual(uncapped.copied, capped.copied);
+    try std.testing.expectEqual(uncapped.kept, capped.kept);
+}
+
+test "a pool cap at the minimum is accepted, with engine pages and a run in that minimum" {
+    const l: Layout = .{ .fixed_bytes = 0, .token_bytes = 1, .page_tokens = 512, .snap_bytes = 0, .run_bytes = 512 };
+    const b: Budget = .{ .room = 1000 * 512, .engine = 0, .lanes = 4, .window = 512, .engine_paged = true };
+    const uncapped = try plan(l, b);
+    const own_pages = l.pages(b.window);
+    const minimum = own_pages + @as(usize, 3) * (1 + l.runPages());
+    try std.testing.expectEqual(minimum, uncapped.most_pages);
+    try std.testing.expect(uncapped.most_pages < uncapped.room_pages);
+    const capped = try plan(l, .{ .room = b.room, .engine = 0, .lanes = 4, .window = 512, .engine_paged = true, .cap_pages = @intCast(minimum) });
+    try std.testing.expectEqual(@as(usize, minimum), capped.pages);
+    try std.testing.expectEqual(uncapped.lanes, capped.lanes);
+    try std.testing.expectError(error.PoolCapTooSmall, plan(l, .{ .room = b.room, .engine = 0, .lanes = 4, .window = 512, .engine_paged = true, .cap_pages = @intCast(minimum - 1) }));
+}
+
+test "a pool cap above the window bound refuses with the bound named separately from the room" {
+    const l: Layout = .{ .fixed_bytes = 0, .token_bytes = 1, .page_tokens = 512, .snap_bytes = 0 };
+    const b: Budget = .{ .room = 1000 * 512, .engine = 0, .lanes = 4, .window = 512 };
+    const uncapped = try plan(l, b);
+    try std.testing.expectEqual(@as(usize, 3), uncapped.most_pages); // three streams at one page each
+    try std.testing.expectEqual(@as(usize, 1000), uncapped.room_pages);
+    try std.testing.expectEqual(@as(usize, 3), uncapped.pages);
+    try std.testing.expectError(error.PoolBelowCap, plan(l, .{ .room = b.room, .engine = 0, .lanes = 4, .window = 512, .cap_pages = 4 }));
 }

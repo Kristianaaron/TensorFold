@@ -36,7 +36,19 @@ const Timer = struct {
 fn keyParts(e: *Engine, h: *Head, v: Vocab, name: []u8, shape: []u8) ![3][]const u8 {
     const c = e.c;
     const gpu = e.ctx.name(name) catch "gpu";
-    const at = try std.fmt.bufPrint(shape, "sm{d} cuda{d} {d}/{d}/{d}/{d}/{d} draft{d} {s}{s}", .{ try e.ctx.capability(), try e.ctx.d.version(), c.layers, c.hidden, c.vocab, c.experts, e.max_len, h.width(v), if (e.k.triton != null) "captured" else "own", if (c.format == .modelopt) " modelopt" else "" });
+    var pack_hash: [16]u8 = undefined;
+    const pack_tag: []const u8 = if (e.exl3_pack_path) |dir| blk: {
+        const path = try std.fs.path.join(e.gpa, &.{ dir, "exl3_experts.json" });
+        defer e.gpa.free(path);
+        const meta = try std.Io.Dir.cwd().readFileAlloc(e.io, path, e.gpa, .limited(1 << 28));
+        defer e.gpa.free(meta);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(meta, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        @memcpy(pack_hash[0..], hex[0..16]);
+        break :blk &pack_hash;
+    } else "none";
+    const at = try std.fmt.bufPrint(shape, "sm{d} cuda{d} {d}/{d}/{d}/{d}/{d} draft{d} {s}{s} wide{} exl3{} pack {s}", .{ try e.ctx.capability(), try e.ctx.d.version(), c.layers, c.hidden, c.vocab, c.experts, e.max_len, h.width(v), if (e.k.triton != null) "captured" else "own", if (c.format == .modelopt) " modelopt" else "", c.wide_window, c.exl3_pack, pack_tag });
     return .{ "nemotron-cuda", gpu, at };
 }
 
@@ -55,7 +67,7 @@ pub fn measure(gpa: std.mem.Allocator, io: std.Io, e: *Engine, h: *Head, model_d
     const all = [_]Vocab{ .subset, .full };
     const heads = all[0..if (e.w.draft_coverage != null) 2 else 1];
     var name: [2][256]u8 = undefined;
-    var shape: [2][192]u8 = undefined;
+    var shape: [2][256]u8 = undefined;
     var parts: [2][3][]const u8 = undefined;
     var keys: [2]?[32]u8 = undefined;
     var kept: [2]?core.draft_depth.Costs = @splat(null);

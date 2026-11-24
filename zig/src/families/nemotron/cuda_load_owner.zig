@@ -24,6 +24,7 @@ fn close(e: *Engine) !void {
     e.side.fork.deinit();
     e.side.join.deinit();
     e.stream.deinit();
+    if (e.exl3_pack_owned) |path| e.gpa.free(path);
     e.gpa.destroy(e);
 }
 var recovery: std.atomic.Mutex = .unlocked;

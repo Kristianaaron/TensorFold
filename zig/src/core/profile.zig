@@ -3,6 +3,14 @@ const std = @import("std");
 
 pub const Profile = enum { stable };
 pub const Class = enum { identical, arithmetic, experimental, debug };
+/// A value a family detected at load, not one an environment variable supplied.
+pub const Detected = struct {
+    name: [:0]const u8,
+    value: []const u8,
+    class: Class,
+    /// Where the family found it, e.g. the model's pack directory.
+    source: []const u8,
+};
 pub const Switch = enum {
     TF_QWEN_KV_PAGES,
     TF_QWEN_KV_PAGES_ALL,
@@ -12,8 +20,13 @@ pub const Switch = enum {
     TF_FLASHNEXT_KV_PAGES,
     TF_FLASHNEXT_KV_PAGES_ALL,
     TF_KV_PAGES,
+    TF_NEMOTRON_WIDE_WINDOW,
+    TF_NEMOTRON_SHARED_GRAPHS,
     TF_GLM_KV_HOST,
     TF_GLM_KV_HOST_SHARED,
+    TF_NEMOTRON_EXL3_PACK,
+    TF_NEMOTRON_KV_POOL_TOKENS,
+    TF_NEMOTRON_MEM_FLOOR,
 };
 pub const Syntax = enum { count, one, auto };
 pub const Entry = struct {
@@ -27,6 +40,8 @@ pub const Entry = struct {
     evidence: []const u8,
     syntax: Syntax = .count,
     stable: ?[:0]const u8 = null,
+    /// An absent environment value can still differ from the default: a family hook detects this switch at load.
+    detected_from: ?[]const u8 = null,
 
     pub fn name(e: Entry) [:0]const u8 {
         return @tagName(e.id);
@@ -64,8 +79,13 @@ pub const entries = [_]Entry{
     .{ .id = .TF_FLASHNEXT_KV_PAGES_ALL, .families = flash, .class = .debug, .syntax = .one, .effect = "Put every stream on pool pages for checks", .evidence = "#1660" },
     .{ .id = .TF_KV_PAGES, .families = &.{"glm5_next"}, .class = .identical, .syntax = .auto, .effect = "GLM KV pool pages; auto from two ranks with BF16, windows with FP8", .evidence = "#1322" },
     .{ .id = .TF_KV_PAGES, .families = &.{ "nemotron_h", "nemotron_h_omni" }, .class = .identical, .report_values = &.{ "0", "all" }, .effect = "Nemotron KV pool pages by default; exact 0 disables, exact all pages every stream", .evidence = "#781" },
+    .{ .id = .TF_NEMOTRON_WIDE_WINDOW, .families = &.{"nemotron_h"}, .class = .identical, .report_values = &.{"0"}, .effect = "Disable non-latent 32-row windows; replies are unchanged", .evidence = "local package z-rows" },
+    .{ .id = .TF_NEMOTRON_SHARED_GRAPHS, .families = &.{ "nemotron_h", "nemotron_h_omni" }, .class = .identical, .report_values = &.{"1"}, .effect = "Nemotron shared verify windows replay CUDA graphs; replies are unchanged", .evidence = "infer-kj-e16-graphs" },
     .{ .id = .TF_GLM_KV_HOST, .families = &.{"glm5_next"}, .class = .identical, .syntax = .one, .effect = "Keep the DSA layers' latent rows on pinned host pages", .evidence = "#1795" },
     .{ .id = .TF_GLM_KV_HOST_SHARED, .families = &.{"glm5_next"}, .class = .identical, .syntax = .one, .effect = "One copy of those host pages across the ranks on one host", .evidence = "#1795" },
+    .{ .id = .TF_NEMOTRON_EXL3_PACK, .families = &.{ "nemotron_h", "nemotron_h_omni" }, .class = .arithmetic, .syntax = .auto, .effect = "EXL3 expert pack path changes Nemotron expert numerics", .evidence = "TensorFold local quant pack", .detected_from = "a pack in the model's experts/ directory when the option and environment are unset" },
+    .{ .id = .TF_NEMOTRON_KV_POOL_TOKENS, .families = &.{ "nemotron_h", "nemotron_h_omni" }, .class = .identical, .effect = "Nemotron KV pool held at N tokens; start-up refuses if the budget cannot hold them", .evidence = "TensorFold local KV pool preset" },
+    .{ .id = .TF_NEMOTRON_MEM_FLOOR, .families = &.{ "nemotron_h", "nemotron_h_omni" }, .class = .identical, .syntax = .auto, .effect = "GB10 serve guard: checked at start-up and fail-closed; defers new requests while other streams run, while an idle engine admits the head request because its pool is preallocated; 0 turns it off", .evidence = "TensorFold GB10 unified-memory serve guard" },
 };
 
 comptime {

@@ -75,6 +75,8 @@ pub const Host = struct {
     core: lanes.Engine,
     host: api.LaneHost,
     startup: []u8 = &.{},
+    detected: [1]api.profile.Detected = undefined, // a family hook's detected profile values, pointed at by Info
+    detected_len: usize = 0,
     lone: ?LoneRun = null, // the family's driver for a lone drafted stream, called with `family`
     store: ?*api.prompt_cache.Store = null, // kept Nemotron states; null when the budget is 0
     kv: kv_pages.Watch = .{}, // what the load ledger hears of the KV pool (cuda_kv_pool.zig)
@@ -472,6 +474,10 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
     h.kv = kv_pages.watchOf(F, loaded, paged);
     h.kv_count = if (admit != null) kv_pages.ledgerPool(F, loaded) else null;
     const bench = if (@hasDecl(F, "benchmark")) F.benchmark(loaded.ctx) else api.Benchmark{ .ranks = 1 };
+    if (@hasDecl(F, "detectedProfile")) if (F.detectedProfile(loaded.ctx)) |found| {
+        h.detected[0] = found;
+        h.detected_len = 1;
+    };
     try h.serve(io, served.facts, loaded.rows, .{
         .benchmark_ranks = bench.ranks,
         .benchmark_group = bench.group,
@@ -479,6 +485,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
         .draft_sources = .{ .drafter = served.source },
         .context_window = @intCast(window),
         .startup = h.startup,
+        .detected = h.detected[0..h.detected_len],
         .policy = if (@hasField(@TypeOf(loaded), "policy")) loaded.policy else "",
         .prompt_cache = h.store != null,
         .decode_share = o.decode_share,

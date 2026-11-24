@@ -45,10 +45,10 @@ pub const Pending = struct {
         return err;
     }
 };
-pub fn load(gpa: std.mem.Allocator, io: std.Io, ops: kern.Ops, dir: []const u8, c: Config, with_mtp: bool, held: *?*Pending) !weights.Weights {
+pub fn load(gpa: std.mem.Allocator, io: std.Io, ops: kern.Ops, dir: []const u8, c: Config, with_mtp: bool, exl3_pack: ?[]const u8, held: *?*Pending) !weights.Weights {
     if (c.format == .mlx) try c.fourOnly("CUDA");
     const p = try gpa.create(Pending);
-    p.* = .{ .gpa = gpa, .ops = ops, .w = .{ .gpa = gpa, .config = c } };
+    p.* = .{ .gpa = gpa, .ops = ops, .w = .{ .gpa = gpa, .config = c, .exl3_path = exl3_pack } };
     p.src = Source.init(gpa, ops) catch |err| {
         gpa.destroy(p);
         return err;
@@ -59,14 +59,32 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, ops: kern.Ops, dir: []const u8, 
         return err;
     };
     p.loader = .{ .gpa = gpa, .ops = ops, .w = &p.w, .src = &p.src.?, .scratch = scratch };
-    fill(p, io, dir, c, with_mtp) catch |err| return p.fail(held, err);
+    fill(p, io, dir, c, with_mtp, exl3_pack) catch |err| return p.fail(held, err);
     p.finish() catch |err| return p.fail(held, err);
+    p.w.exl3_path = null; // valid only during load; the engine keeps its own path for the cost key
     const out = p.w;
     p.temporary();
     gpa.destroy(p);
     return out;
 }
-fn fill(p: *Pending, io: std.Io, dir: []const u8, c: Config, with_mtp: bool) !void {
+/// Every pack refusal before the first upload: metadata, shard files and the router binding.
+fn checkPack(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, c: Config, src: anytype, ck: *core.Checkpoint, pre: []const u8) !void {
+    var moe_layers: [@import("config.zig").max_layers]usize = undefined;
+    var moe_count: usize = 0;
+    for (c.kinds[0..c.layers], 0..) |kind, i| {
+        if (kind == .moe) {
+            moe_layers[moe_count] = i;
+            moe_count += 1;
+        }
+    }
+    const exl3 = @import("exl3_pack.zig");
+    try exl3.checkPackFiles(gpa, io, pack, c.expert_width, moe_layers[0..moe_count]);
+    const bound = try exl3.binding(gpa, io, pack, c.expert_width, moe_layers[0..moe_count]);
+    const here = try exl3.routerSha256(src, ck, pre, c);
+    try exl3.requireBinding(bound, here);
+}
+
+fn fill(p: *Pending, io: std.Io, dir: []const u8, c: Config, with_mtp: bool, exl3_pack: ?[]const u8) !void {
     const gpa = p.gpa;
     const ops = p.ops;
     const w = &p.w;
@@ -77,6 +95,7 @@ fn fill(p: *Pending, io: std.Io, dir: []const u8, c: Config, with_mtp: bool) !vo
     defer core.checkpoint.cache.close(&ck);
     try src.add(&ck);
     const pre = c.prefix();
+    if (exl3_pack) |pack| try checkPack(gpa, io, pack, c, src, &ck, pre);
     const readers = try core.checkpoint_read_ahead.optInReaders();
     w.blocks = try gpa.alloc(Block, c.layers);
     for (c.kinds[0..c.layers], 0..) |kind, i| {
@@ -92,7 +111,7 @@ fn fill(p: *Pending, io: std.Io, dir: []const u8, c: Config, with_mtp: bool) !vo
         switch (kind) {
             .mamba => b.mamba = try L.mamba(&ck, try join(&nb, name, ".mamba"), mixer),
             .attention => b.attn = try L.attention(&ck, try join(&nb, name, ".attn"), mixer),
-            .moe => b.moe = if (c.bolt) try modelopt.latent(L, &ck, try join(&nb, name, ".moe"), mixer, c, i) else if (c.latent > 0) try latent.load(L, &ck, try join(&nb, name, ".moe"), mixer, c, @intCast(i)) else try L.moe(&ck, try join(&nb, name, ".moe"), mixer, c),
+            .moe => b.moe = if (exl3_pack) |pack| try L.moeExl3(&ck, try join(&nb, name, ".moe"), mixer, c, pack, i) else if (c.bolt) try modelopt.latent(L, &ck, try join(&nb, name, ".moe"), mixer, c, i) else if (c.latent > 0) try latent.load(L, &ck, try join(&nb, name, ".moe"), mixer, c, @intCast(i)) else try L.moe(&ck, try join(&nb, name, ".moe"), mixer, c),
         }
         w.blocks[i] = b;
         _ = try reading.check();
@@ -119,4 +138,41 @@ fn fill(p: *Pending, io: std.Io, dir: []const u8, c: Config, with_mtp: bool) !vo
     if (with_mtp and c.format == .mlx) try weights.loadMtp(gpa, io, L, &ck, dir, c);
     try src.flush();
     try ops.s.synchronize();
+}
+
+test "a pack binding mismatch is refused by the pre-loop check before any upload" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const header = "{\"backbone.layers.0.mixer.gate.weight\":{\"dtype\":\"BF16\",\"shape\":[2,4],\"data_offsets\":[0,16]}}";
+    var model: [8 + header.len + 16]u8 = undefined;
+    std.mem.writeInt(u64, model[0..8], header.len, .little);
+    @memcpy(model[8..][0..header.len], header);
+    @memset(model[8 + header.len ..], 3);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &model });
+    const meta = "{\"format\":\"tensorfold-nemotron-exl3-experts/1\",\"codebook\":\"mul1\",\"width\":1920,\"real_width\":1856,\"experts\":130,\"layers\":[0],\"mtp_layers\":[],\"manifest\":{},\"binding\":{\"router_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"shared\":[128,129],\"files\":[\"experts.safetensors\"]}";
+    try tmp.dir.createDirPath(io, "experts");
+    try tmp.dir.writeFile(io, .{ .sub_path = "experts/exl3_experts.json", .data = meta });
+    try tmp.dir.writeFile(io, .{ .sub_path = "experts/experts.safetensors.index.json", .data = "{\"weight_map\":{\"a\":\"experts.safetensors\"}}" });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const pack = try std.fs.path.join(a, &.{ dir, "experts" });
+    defer a.free(pack);
+    var ck: core.Checkpoint = .{ .gpa = a, .io = io };
+    defer ck.close();
+    try ck.add(dir, "model.safetensors");
+    var c: Config = undefined;
+    c.layers = 1;
+    c.kinds[0] = .moe;
+    c.experts = 2;
+    c.hidden = 4;
+    c.expert_width = 1856;
+    const TestSource = struct {
+        pub fn read(_: *@This(), out: []u8, bytes: []const u8) !void {
+            @memcpy(out, bytes);
+        }
+    };
+    var source: TestSource = .{};
+    try std.testing.expectError(error.Exl3PackBinding, checkPack(a, io, pack, c, &source, &ck, ""));
 }

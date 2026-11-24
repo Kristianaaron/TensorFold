@@ -5,6 +5,7 @@ const Config = @import("config.zig").Config;
 const latent = @import("cuda_latent.zig");
 
 pub const model_type = "nemotron_h_omni";
+pub const also_model_types = native.also_model_types;
 pub const formats = native.formats;
 /// --vision-image-tokens unless given: four images at the most tokens NVIDIA's processor gives one (3,328 each).
 pub const default_image_tokens: u32 = 13312;
@@ -28,6 +29,9 @@ pub const snap_slots = native.snap_slots;
 pub const snap_place = native.snap_place;
 pub const window_rows = native.window_rows;
 pub const attach = native.attach;
+pub const detectedProfile = native.detectedProfile;
+pub const ledgerPool = native.ledgerPool;
+pub const poolPageCap = native.poolPageCap;
 pub const fits = native.fits;
 pub const slide = native.slide;
 pub const learnModel = native.learnModel;
@@ -64,6 +68,26 @@ test "Omni learner: the native wrapper registers the existing learner and servin
         try std.testing.expect(@field(@This(), "plainShared") == native.plainShared);
         try std.testing.expect(open == native.open);
     }
+}
+
+// The native host probes optional family declarations by name: an Omni wrapper must expose every one Nemotron does.
+test "Omni exposes every declaration the native CUDA host probes" {
+    const probed = [_][]const u8{
+        "also_model_types", "attach",            "benchmark",         "contextCeiling",    "default_image_tokens",
+        "detectedProfile",  "drafter_refusal",   "explains_open",     "fits",              "healthy",           "kept_disk",
+        "kvPool",           "learnModel",        "ledgerPool",        "linked",            "openDrafter",
+        "Options",          "pagedLayout",       "placementWeightBytes", "poolPageCap",   "rankRoom",
+        "share_attach",     "share_grid",        "slide",             "snap_charged",      "snap_fork",
+        "snap_grid",        "snap_host",         "snap_lookahead",    "snap_min_bytes",    "snap_place",
+        "snap_ready",       "snap_repeat_min",   "snap_reuses",       "snap_save",         "snap_slots",
+        "snap_spare",       "takes_drafter",     "tensorWeightBytes", "tp_draft_snapshots", "visionBytes",
+        "warm_quiet",       "weightShare",       "window_rows",
+    };
+    inline for (probed) |name| {
+        if (comptime @hasDecl(native, name)) try std.testing.expect(@hasDecl(@This(), name));
+    }
+    try std.testing.expect(@hasDecl(native, "poolPageCap"));
+    try std.testing.expect(@hasDecl(@This(), "ledgerPool"));
 }
 
 test {

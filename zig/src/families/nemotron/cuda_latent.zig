@@ -379,7 +379,7 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
     }
     try route(f, m, b.y, rows);
     try f.mark(.route);
-    try o.linear().decode(o.s, lt.into, .{ .x = b.y, .part = o.part }, b.lat, rows);
+    try o.dense(b.y, 0, lt.into, b.lat, rows);
     if (f.tp != null) try worker.send(f, lt.id, rows); // the other ranks' shares start while ours run
     try routed(o, lt.t, scratch, b.pick, b.lat, rows, own, c, b.ymoe);
     if (side == null) try sharedRows(o, lt.t, scratch, b.y, rows, own, c, sh);
@@ -417,7 +417,7 @@ pub fn run(f: *const fwd.Forward, m: W.MoE, rows: usize) !void {
         a.add(int(c.latent));
         try go(fns.combine, o.s, .{ rows, (c.latent + 255) / 256, 1 }, 256, 0, &a);
     }
-    try o.linear().decode(o.s, lt.out, .{ .x = b.comb, .part = o.part }, b.delta, rows);
+    try o.dense(b.comb, 0, lt.out, b.delta, rows);
     if (side) |sd| { // the shared rows' first reader is the add below
         try o.s.wait(sd.join);
         try f.mark(.shared_wait);

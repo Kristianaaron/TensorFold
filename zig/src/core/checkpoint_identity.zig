@@ -23,6 +23,14 @@ pub fn identity(gpa: std.mem.Allocator, io: Io, dir: []const u8) ![32]u8 {
         h.update(std.mem.asBytes(&size));
         h.update(try header(a, io, file, size));
     }
+    const pack = "experts/exl3_experts.json";
+    if (Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(a, &.{ dir, pack }), a, .limited(1 << 28))) |bytes| {
+        h.update(pack);
+        h.update(bytes);
+    } else |err| switch (err) {
+        error.FileNotFound, error.NotDir => {},
+        else => return err,
+    }
     return h.finalResult();
 }
 
@@ -364,6 +372,37 @@ pub fn fullWithCache(gpa: std.mem.Allocator, io: Io, dir: []const u8, root: ?[]c
     h.update(&meta);
     h.update(&bytes);
     return h.finalResult();
+}
+
+test "the identity hashes a pack's metadata beside the shards, and not without it" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const head = "{\"m.layers.0.d.weight\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]}}";
+    var bytes: [8 + head.len + 4]u8 = undefined;
+    std.mem.writeInt(u64, bytes[0..8], head.len, .little);
+    @memcpy(bytes[8..][0..head.len], head);
+    @memset(bytes[8 + head.len ..], 7);
+    for ([_][]const u8{ "a", "b" }) |name| {
+        try tmp.dir.createDir(io, name, .default_dir);
+        var d = try tmp.dir.openDir(io, name, .{});
+        defer d.close(io);
+        try d.writeFile(io, .{ .sub_path = "config.json", .data = "{\"hidden_size\": 8}" });
+        try d.writeFile(io, .{ .sub_path = "model.safetensors", .data = &bytes });
+    }
+    const with_pack = try tmp.dir.realPathFileAlloc(io, "a", a);
+    defer a.free(with_pack);
+    const without_pack = try tmp.dir.realPathFileAlloc(io, "b", a);
+    defer a.free(without_pack);
+    const before = try identity(a, io, with_pack);
+    try std.testing.expectEqual(before, try identity(a, io, without_pack));
+    const experts = try tmp.dir.createDirPathOpen(io, "a/experts", .{});
+    defer experts.close(io);
+    try experts.writeFile(io, .{ .sub_path = "exl3_experts.json", .data = "{\"pack\":1}" });
+    const after = try identity(a, io, with_pack);
+    try std.testing.expect(!std.mem.eql(u8, &before, &after));
+    try std.testing.expectEqual(before, try identity(a, io, without_pack));
 }
 
 test {

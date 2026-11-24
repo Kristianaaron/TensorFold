@@ -117,6 +117,8 @@ fn env(s: Setup, name: []const u8) ?[]const u8 {
 }
 
 const ProfileEnvironment = struct {
+    /// The family's own detected overrides (an auto-found EXL3 pack), beside the environment's.
+    detected: []const api.profile.Detected = &.{},
     pub fn get(_: @This(), name: [:0]const u8) ?[]const u8 {
         return platform.getenv(name);
     }
@@ -256,7 +258,7 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     const now = std.Io.Clock.awake.now(io).toNanoseconds();
     const loaded = if (s.started > 0) @as(f64, @floatFromInt(now - s.started)) / 1e9 else 0;
     var window_text: [24]u8 = undefined;
-    const profile_line = @import("profile_line.zig").format(a, args.profile, s.model_type, s.identity.backend, ProfileEnvironment{}) catch
+    const profile_line = @import("profile_line.zig").format(a, args.profile, s.model_type, s.identity.backend, ProfileEnvironment{ .detected = srv.info.detected }) catch
         "profile: stable; registered overrides: unavailable (out of memory)";
     log.line("{s}", .{profile_line});
     log.line("serving {s} at http://{s}:{d}/v1 (sampling: {s}; drafts: {f}; context: {s}; loaded in {d:.1}s)", .{

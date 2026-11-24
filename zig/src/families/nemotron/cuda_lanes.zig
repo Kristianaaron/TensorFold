@@ -274,6 +274,7 @@ pub const Cuda = struct {
         const e = self.e;
         const ids = s.prompt();
         if (ids.len == 0 or ids.len + s.max_new + state.max_rows > e.max_len) return error.PromptTooLong;
+        e.invalidateSharedGraphs();
         const gop = try self.lanes.getOrPut(self.gpa, s);
         if (gop.found_existing) self.drop(gop.value_ptr.*);
         // the engine's own sequence while it is free: its rounds replay the captured graphs
@@ -543,6 +544,7 @@ pub const Cuda = struct {
         const self = of(ptr);
         const kv = self.lanes.fetchRemove(s) orelse return;
         self.e.stream.synchronize() catch {};
+        self.e.invalidateSharedGraphs();
         self.drop(kv.value);
     }
 
@@ -552,7 +554,7 @@ pub const Cuda = struct {
         if (seq_graphs.logFromEnv()) {
             const d = self.e.stats.since(l.stats);
             const ms = @as(f64, @floatFromInt(d.capture_ns)) / 1e6;
-            std.log.info("graphs while a request on {s} sequence ran: {d} captures in {d:.1} ms, {d} replays of graphs it captured for itself, {d} eager windows", .{ if (l.own) "the own" else "another", d.captures, ms, d.replays, d.eager });
+            std.log.info("graphs while a request on {s} sequence ran: {d} own-graph captures and {d} shared captures in {d:.1} ms, {d} replays of its own graphs, {d} shared-window hits, {d} eager windows", .{ if (l.own) "the own" else "another", d.captures - d.shared_captures, d.shared_captures, ms, d.replays - d.shared_hits, d.shared_hits, d.eager });
         }
         if (l.own) self.own_free = true else if (l.paged) {
             _ = self.pages.?.close(l.seq);

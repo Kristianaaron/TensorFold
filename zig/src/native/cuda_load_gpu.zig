@@ -181,6 +181,7 @@ test "native Bolt load failure keeps destinations and kernel GPU parents through
     const d = &g.driver;
     const e = try t.allocator.create(nemotron.Engine);
     e.gpa = t.allocator;
+    e.exl3_pack_owned = null; // close() frees it when set
     e.ctx = &g.ctx;
     e.load_next = null;
     e.load_has_weights = false;
@@ -194,6 +195,7 @@ test "native Bolt load failure keeps destinations and kernel GPU parents through
     e.k.affine.split = null;
     e.k.latent = null;
     e.k.ck = null;
+    e.k.exl3 = null;
     const module: cuda.Module = .{ .d = d, .handle = @ptrFromInt(6) };
     e.k.emb.mod = module;
     e.k.norms.mod = module;
@@ -288,6 +290,7 @@ fn partialEngine(g: *Gpu) !*nemotron.Engine {
     try g.ctx.makeCurrent();
     const e = try t.allocator.create(nemotron.Engine);
     e.gpa = t.allocator;
+    e.exl3_pack_owned = null; // close() frees it when set
     e.ctx = &g.ctx;
     e.load_next = null;
     e.load_has_weights = false;
@@ -303,6 +306,7 @@ fn partialEngine(g: *Gpu) !*nemotron.Engine {
     e.k.affine.split = null;
     e.k.latent = null;
     e.k.ck = null;
+    e.k.exl3 = null;
     const module: cuda.Module = .{ .d = d, .handle = @ptrFromInt(6) };
     e.k.emb.mod = module;
     e.k.norms.mod = module;

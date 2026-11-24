@@ -77,24 +77,68 @@ pub fn layer(u: *Uploader, a: std.mem.Allocator, dims: usize, width: usize, cb: 
     const mark = u.bufs.items.len;
     errdefer u.rollback(mark);
     const e = gate.len;
-    if (up.len != e or down.len != e or e == 0) return error.BadExperts;
+    const relu2 = act_mode == 3;
+    if ((relu2 and up.len != 0) or (!relu2 and up.len != e) or down.len != e or e == 0) return error.BadExperts;
     const gt = try pointers(u, a, gate);
     defer a.free(gt);
-    const ut = try pointers(u, a, up);
-    defer a.free(ut);
+    const ut = if (relu2) gt else try pointers(u, a, up);
+    defer if (!relu2) a.free(ut);
     const dt = try pointers(u, a, down);
     defer a.free(dt);
+    if (!relu2) {
+        const gate_dev = try u.dev(std.mem.sliceAsBytes(gt));
+        const up_dev = try u.dev(std.mem.sliceAsBytes(ut));
+        const down_dev = try u.dev(std.mem.sliceAsBytes(dt));
+        const gate_widths = try k2s(u, a, gate);
+        const up_widths = try k2s(u, a, up);
+        const down_widths = try k2s(u, a, down);
+        const gate_suh = try stacked(u, a, gate, dims, "suh");
+        const up_suh = try stacked(u, a, up, dims, "suh");
+        const gate_svh = try stacked(u, a, gate, width, "svh");
+        const up_svh = try stacked(u, a, up, width, "svh");
+        const suh_d = try stacked(u, a, down, width, "suh");
+        const svh_d = try stacked(u, a, down, dims, "svh");
+        return .{
+            .gate = gate_dev,
+            .up = up_dev,
+            .down = down_dev,
+            .gate_k2 = gate_widths,
+            .up_k2 = up_widths,
+            .down_k2 = down_widths,
+            .suh_g = gate_suh,
+            .suh_u = up_suh,
+            .svh_g = gate_svh,
+            .svh_u = up_svh,
+            .suh_d = suh_d,
+            .svh_d = svh_d,
+            .experts = e,
+            .dims = dims,
+            .width = width,
+            .codebook = cb,
+            .gu_stride = 0,
+            .limit = limit,
+            .act_mode = act_mode,
+        };
+    }
+    const gate_dev = try u.dev(std.mem.sliceAsBytes(gt));
+    const up_dev = if (relu2) gate_dev else try u.dev(std.mem.sliceAsBytes(ut));
+    const gate_widths = try k2s(u, a, gate);
+    const up_widths = if (relu2) gate_widths else try k2s(u, a, up);
+    const gate_suh = try stacked(u, a, gate, dims, "suh");
+    const up_suh = if (relu2) gate_suh else try stacked(u, a, up, dims, "suh");
+    const gate_svh = try stacked(u, a, gate, width, "svh");
+    const up_svh = if (relu2) gate_svh else try stacked(u, a, up, width, "svh");
     return .{
-        .gate = try u.dev(std.mem.sliceAsBytes(gt)),
-        .up = try u.dev(std.mem.sliceAsBytes(ut)),
+        .gate = gate_dev,
+        .up = up_dev,
         .down = try u.dev(std.mem.sliceAsBytes(dt)),
-        .gate_k2 = try k2s(u, a, gate),
-        .up_k2 = try k2s(u, a, up),
+        .gate_k2 = gate_widths,
+        .up_k2 = up_widths,
         .down_k2 = try k2s(u, a, down),
-        .suh_g = try stacked(u, a, gate, dims, "suh"),
-        .suh_u = try stacked(u, a, up, dims, "suh"),
-        .svh_g = try stacked(u, a, gate, width, "svh"),
-        .svh_u = try stacked(u, a, up, width, "svh"),
+        .suh_g = gate_suh,
+        .suh_u = up_suh,
+        .svh_g = gate_svh,
+        .svh_u = up_svh,
         .suh_d = try stacked(u, a, down, width, "suh"),
         .svh_d = try stacked(u, a, down, dims, "svh"),
         .experts = e,
@@ -227,6 +271,20 @@ test "expert upload retains independent projection widths and expands packed sca
     }
     try std.testing.expectEqual(@as(usize, 18), u.bufs.items.len);
     try std.testing.expectEqual(@as(u16, 0xbc00), std.mem.readInt(u16, mock.copied[0..2], .little));
+}
+
+test "squared ReLU upload stores one up projection and aliases its device views" {
+    const mock = @import("exl3_mock.zig");
+    var d = mock.init();
+    var u: Uploader = .{ .d = &d, .gpa = std.testing.allocator, .max_buffers = 16 };
+    defer u.deinit();
+    const scales: [256]u8 = @splat(0);
+    const one = [_]Proj{.{ .trellis = &.{ 0, 0 }, .suh = &scales, .svh = &scales, .k2 = 8 }};
+    const l = try layer(&u, std.testing.allocator, 128, 128, .mul1, 0, 3, &one, &.{}, &one);
+    try std.testing.expectEqual(l.gate, l.up);
+    try std.testing.expectEqual(l.gate_k2, l.up_k2);
+    try std.testing.expectEqual(l.suh_g, l.suh_u);
+    try std.testing.expectEqual(l.svh_g, l.svh_u);
 }
 
 test {

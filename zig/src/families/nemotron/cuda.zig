@@ -38,7 +38,14 @@ pub const identity = @import("core").checkpoint_identity;
 
 test {
     _ = omni;
+    _ = native;
+    _ = engine;
+    _ = @import("exl3_pack.zig");
+    _ = @import("exl3_pack_test.zig");
+    _ = @import("cuda_native_mem_test.zig");
+    _ = @import("cuda_weights.zig"); // its MTP pack test lives here, unreached by the server build
     _ = @import("cuda_bolt_lanes_test.zig");
+    _ = @import("exl3_relu2_test.zig");
     _ = @import("cuda_lanes.zig");
     _ = @import("cuda_shared_grants_test.zig");
     _ = vision;

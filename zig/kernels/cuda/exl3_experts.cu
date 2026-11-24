@@ -132,7 +132,7 @@ extern "C" __global__ void tf_exl3_experts_rot_in(const RotInArgs a) {
     for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
 }
 
-// Program (slot, 128-block of the width): splits summed in order, rotated, * svh, SwiGLU (0: bf16, 1: fp32), then Xd.
+// Program (slot, 128-block of the width): splits summed in order, rotated, * svh, activation, then Xd.
 struct GateUpArgs {
     const float* z; // [(mat * sk + split) * P + p] * N + col
     const int* pick; // int32 [P]
@@ -157,18 +157,21 @@ extern "C" __global__ void tf_exl3_gateup_epilogue(const GateUpArgs a) {
         float sg = 0.f, su = 0.f;
         for (int s = 0; s < a.sk; ++s) {
             sg += a.z[((size_t)(0 * a.sk + s) * a.p + p) * a.n + n + j];
-            su += a.z[((size_t)(1 * a.sk + s) * a.p + p) * a.n + n + j];
+            if (a.act_mode != 3) su += a.z[((size_t)(1 * a.sk + s) * a.p + p) * a.n + n + j];
         }
         gv[j] = sg;
         uv[j] = su;
     }
     fwht128(gv, lane);
-    fwht128(uv, lane);
+    if (a.act_mode != 3) fwht128(uv, lane);
     float v[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         float act;
-        if (a.act_mode == 0) {
+        if (a.act_mode == 3) {
+            const float h = gv[j] * HAD_SCALE * __half2float(a.svh_g[(size_t)e * a.n + n + j]);
+            act = h > 0.f ? h * h : 0.f;
+        } else if (a.act_mode == 0) {
             float gg = bf16r(gv[j] * HAD_SCALE * __half2float(a.svh_g[(size_t)e * a.n + n + j]));
             float uu = bf16r(uv[j] * HAD_SCALE * __half2float(a.svh_u[(size_t)e * a.n + n + j]));
             if (a.limit > 0) { gg = upTo(gg, a.limit); uu = within(uu, a.limit); }
@@ -288,8 +291,11 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_prompt_gu(const hal
 
     __shared__ __align__(16) unsigned char smem_raw[tsmem_bytes()];   // one buffer for either instantiation
     __shared__ int rows_sh[TPM];
-    if (xdiv > 1) tgateup<TPM>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
-    else tgateup<2 * TPM>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh);
+    if (act_mode == 3) {
+        if (xdiv > 1) tgateup<1, TPM>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
+        else tgateup<1, 2 * TPM>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh);
+    } else if (xdiv > 1) tgateup<2, TPM>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, xdiv, limit, act_mode, smem_raw, rows_sh);
+    else tgateup<2, 2 * TPM>(Xg, Xu, Tg, Tu, items, counts, members, svh_g, svh_u, suh_d, xd, K, N, 1, limit, act_mode, smem_raw, rows_sh);
 }
 
 // Block (256 model-width columns, item): y[row][slot][:] = the down epilogue of the item's pairs (this rank's share).

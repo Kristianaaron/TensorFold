@@ -37,7 +37,8 @@ pub fn count(comptime F: type, a: Allocator, loaded: anytype, o: api.Open, b: Bu
     const grow = budget.growRoom(b.room, !@hasField(F.Options, "lanes"));
     const wrapped = kv_pages.wrapped(F, loaded, free, b.stream_bytes, b.room);
     if (wrapped.layout) |l| {
-        const paged = try kv_pages.plan(F, a, l, wrapped.room, o, @intCast(b.window), problem, b.host_cache, kv_pages.enginePaged(loaded), if (b.share) 1_000_000 else 0) orelse return null;
+        const cap_pages: u64 = if (comptime @hasDecl(F, "poolPageCap")) try F.poolPageCap(loaded.ctx) else 0;
+        const paged = try kv_pages.plan(F, a, l, wrapped.room, o, @intCast(b.window), problem, b.host_cache, kv_pages.enginePaged(loaded), if (b.share) 1_000_000 else 0, cap_pages) orelse return null;
         return .{ .streams = paged.lanes, .paged = paged, .layout = l };
     }
     // --parallel caps the streams; each request reserves its own bytes (a family that allocates per request)

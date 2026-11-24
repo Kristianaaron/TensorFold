@@ -12,16 +12,21 @@ const latent = @import("cuda_latent.zig");
 const worker = @import("cuda_worker.zig");
 
 pub const max_rows = 32; // a verify window's rows at most (the widest row tile of the row-parallel kernels)
+pub const exl3_slab_rows = 512;
+
+pub fn slab(r0: usize, rows: usize, slots: usize, hidden: usize) struct { rows: usize, x: usize, picks: usize, y: usize } {
+    return .{ .rows = rows, .x = r0 * hidden * 2, .picks = r0 * slots * 4, .y = r0 * slots * hidden * 4 };
+}
+
 pub const prefill_rows = 2048; // rows of a staggered segment's chunk, and of a pass under dumps or lessons
 pub const pass_rows = 2 * prefill_rows; // rows a serial prompt pass runs at most (a row's bits are the same at any cut)
 pub const yield_rows = 256; // rows of a background pass's chunk: a request that arrives waits for one at most
 pub const chunk_keys = 512; // keys an attention chunk holds, at fixed absolute positions
-const shared_rows = cuda.qlinear.Affine4Kernels.max_rows; // rows a shared plan covers (windowRows without a latent MoE)
+const shared_rows = max_rows;
 const shared_words = 2 * shared_rows + 8 * shared_rows; // the shared expert's members, then (items, counts) a row count
 
-/// Super verifies 32 rows; Bolt copies and non-latent affine models retain their qualified 16-row window.
 pub fn windowRows(c: Config) usize {
-    return if (c.latent > 0 and !c.bolt) max_rows else cuda.qlinear.Affine4Kernels.max_rows;
+    return if (c.wide_window or (c.latent > 0 and !c.bolt)) max_rows else cuda.qlinear.Affine4Kernels.max_rows;
 }
 
 /// Sub-allocations of one device allocation, 256-byte aligned like the driver's own.
@@ -285,6 +290,7 @@ pub const Buffers = struct {
     plan: kern.Plan,
     act: u64,
     ymoe: u64,
+    exl3: u64 = 0,
     rule: u64, // the sequence's sampled rule, as sample.cu reads it
     table: u64, // the bound sequence's page table (0: contiguous KV planes)
     shared: u64, // the shared expert's fixed plans: one initialized plan per row count
@@ -302,10 +308,12 @@ pub const Buffers = struct {
     pub fn init(d: *const cuda.Driver, c: Config, max_len: usize, nch: usize, carve: ?*cuda.Carveout) !Buffers {
         const own = seqSizes(c, max_len);
         const scratch = scratchSizes(c, nch);
+        const exl3_bytes = try exl3ScratchBytes(c);
         const carved = try Carved.take(carve, own[0]);
         errdefer if (carved) |x| x.give();
         var total = Carved.arenaBytes(carved, &own);
         for (scratch) |n| total += n + 256;
+        if (exl3_bytes > 0) total += exl3_bytes + 256;
         var a: Arena = .{ .buf = try cuda.DeviceBuffer.alloc(d, total) };
         errdefer a.buf.free();
         var b: Buffers = undefined;
@@ -314,6 +322,7 @@ pub const Buffers = struct {
         b.state_bytes = own[0..7].*;
         inline for (seq_fields, own, 0..) |name, n, i| @field(b, name) = if (carved != null and i < 2) carved.?.kv[i].ptr else a.take(n);
         for (b.scratchPtrs(), scratch) |f, n| f.* = a.take(n);
+        b.exl3 = if (exl3_bytes > 0) a.take(exl3_bytes) else 0;
         b.arena = a;
         return b;
     }
@@ -321,12 +330,15 @@ pub const Buffers = struct {
     /// Its own scratch for another prompt segment, sharing `b`'s caches and state (follow); deinit frees the scratch.
     pub fn sibling(b: *const Buffers, d: *const cuda.Driver, c: Config, nch: usize) !Buffers {
         const scratch = scratchSizes(c, nch);
+        const exl3_bytes = try exl3ScratchBytes(c);
         var total: usize = 0;
         for (scratch) |n| total += n + 256;
+        if (exl3_bytes > 0) total += exl3_bytes + 256;
         var s: Buffers = b.*;
         s.carved = null; // the owner gives its planes back
         s.arena = .{ .buf = try cuda.DeviceBuffer.alloc(d, total) };
         for (s.scratchPtrs(), scratch) |f, n| f.* = s.arena.take(n);
+        s.exl3 = if (exl3_bytes > 0) s.arena.take(exl3_bytes) else 0;
         // the shared expert's plans and pair ids are written once, by the owner's load (initShared)
         s.shared = b.shared;
         s.sids = b.sids;
@@ -449,6 +461,25 @@ pub const Buffers = struct {
     }
 };
 
+pub fn exl3ScratchBytes(c: Config) !usize {
+    if (!c.exl3_pack) return 0;
+    const width = (c.expert_width + 127) / 128 * 128;
+    const l: cuda.exl3_experts.Layer = .{
+        .gate = 0, .up = 0, .down = 0, .gate_k2 = 0, .up_k2 = 0, .down_k2 = 0,
+        .suh_g = 0, .suh_u = 0, .svh_g = 0, .svh_u = 0, .suh_d = 0, .svh_d = 0,
+        .experts = c.experts + 2, .dims = c.hidden, .width = width, .codebook = .mul1, .act_mode = 3,
+    };
+    return cuda.exl3_experts.scratchBytes(l, exl3_slab_rows, c.slots());
+}
+
+test "EXL3 slabs offset bf16 inputs, picks and fp32 slot outputs by their row shapes" {
+    const x = slab(7, 3, 5, 11);
+    try std.testing.expectEqual(@as(usize, 3), x.rows);
+    try std.testing.expectEqual(@as(usize, 7 * 11 * 2), x.x);
+    try std.testing.expectEqual(@as(usize, 7 * 5 * 4), x.picks);
+    try std.testing.expectEqual(@as(usize, 7 * 5 * 11 * 4), x.y);
+}
+
 test "each row count's latent shared plan holds its pairs and items, apart from the next, inside the shared slot" {
     var c: Config = undefined;
     c.latent = 1024;
@@ -469,4 +500,30 @@ test "each row count's latent shared plan holds its pairs and items, apart from 
             try std.testing.expect(if (rows < max_rows) end <= b.latentPlan(c, rows + 1).members else end <= sharedBytes(c));
         }
     }
+}
+
+test "window rows follow the wide and latent config switches" {
+    var c: Config = std.mem.zeroes(Config);
+    c.bolt = false;
+    c.wide_window = false;
+    c.latent = 0;
+    c.layers = 0;
+    c.hidden = 4;
+    c.vocab = 5;
+    try std.testing.expectEqual(cuda.qlinear.Affine4Kernels.max_rows, windowRows(c));
+    var sizes = seqSizes(c, 4096);
+    try std.testing.expectEqual(@as(usize, 16 * 4), sizes[8]);
+    try std.testing.expectEqual(@as(usize, 16 * 4 * 2), sizes[9]);
+    try std.testing.expectEqual(@as(usize, 16 * 4), sizes[10]);
+    c.wide_window = true;
+    try std.testing.expectEqual(max_rows, windowRows(c));
+    sizes = seqSizes(c, 4096);
+    try std.testing.expectEqual(@as(usize, 32 * 4), sizes[8]);
+    try std.testing.expectEqual(@as(usize, 32 * 4 * 2), sizes[9]);
+    try std.testing.expectEqual(@as(usize, 32 * 4), sizes[10]);
+    c.wide_window = false;
+    c.latent = 1;
+    try std.testing.expectEqual(max_rows, windowRows(c));
+    c.wide_window = true;
+    try std.testing.expectEqual(max_rows, windowRows(c));
 }

@@ -22,8 +22,20 @@ pub fn format(a: std.mem.Allocator, profile: p.Profile, family: []const u8, back
         const raw = environment.get(e.name()) orelse continue;
         if (!e.differs(raw)) continue;
         try out.writer.print("{s} {s}=", .{ if (found) ";" else "", e.name() });
-        try shown(&out.writer, raw);
+        if (std.mem.eql(u8, e.name(), "TF_NEMOTRON_EXL3_PACK")) {
+            const off = raw.len == 0 or std.mem.eql(u8, raw, "0") or std.mem.eql(u8, raw, "off");
+            try out.writer.writeAll(if (off) "off" else "set");
+        } else {
+            try shown(&out.writer, raw);
+        }
         try out.writer.print(" ({s}, env)", .{@tagName(e.class)});
+        found = true;
+    }
+    for (environment.detected) |d| {
+        const id = p.registered(d.name) orelse continue;
+        if (!p.entry(id).applies(family, backend)) continue;
+        if (environment.get(d.name)) |raw| if (p.entry(id).differs(raw)) continue; // already reported as the environment's
+        try out.writer.print("{s} {s}={s} ({s}, {s})", .{ if (found) ";" else "", d.name, d.value, @tagName(d.class), d.source });
         found = true;
     }
     if (!found) try out.writer.writeAll(" none");
@@ -31,12 +43,17 @@ pub fn format(a: std.mem.Allocator, profile: p.Profile, family: []const u8, back
 }
 
 const TestEnv = struct {
+    detected: []const p.Detected = &.{},
     qwen: ?[]const u8 = null,
     all: ?[]const u8 = null,
     share: ?[]const u8 = null,
     glm_pages: ?[]const u8 = null,
     glm_host: ?[]const u8 = null,
     glm_shared: ?[]const u8 = null,
+    wide_window: ?[]const u8 = null,
+    exl3_pack: ?[]const u8 = null,
+    kv_pool_tokens: ?[]const u8 = null,
+    mem_floor: ?[]const u8 = null,
     pub fn get(e: @This(), name: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, name, "TF_QWEN_KV_PAGES")) return e.qwen;
         if (std.mem.eql(u8, name, "TF_QWEN_KV_PAGES_ALL")) return e.all;
@@ -44,6 +61,10 @@ const TestEnv = struct {
         if (std.mem.eql(u8, name, "TF_KV_PAGES")) return e.glm_pages;
         if (std.mem.eql(u8, name, "TF_GLM_KV_HOST")) return e.glm_host;
         if (std.mem.eql(u8, name, "TF_GLM_KV_HOST_SHARED")) return e.glm_shared;
+        if (std.mem.eql(u8, name, "TF_NEMOTRON_WIDE_WINDOW")) return e.wide_window;
+        if (std.mem.eql(u8, name, "TF_NEMOTRON_EXL3_PACK")) return e.exl3_pack;
+        if (std.mem.eql(u8, name, "TF_NEMOTRON_KV_POOL_TOKENS")) return e.kv_pool_tokens;
+        if (std.mem.eql(u8, name, "TF_NEMOTRON_MEM_FLOOR")) return e.mem_floor;
         if (std.mem.eql(u8, name, "TF_GLM_KV_SHARE")) return null;
         if (std.mem.eql(u8, name, "TF_KV_SHARE")) return null;
         return "fixture-secret-must-not-be-read";
@@ -116,4 +137,71 @@ test "profile line: Nemotron paging reports exact off and all, independently of 
         for ([_][]const u8{ "metal", "hip", "xpu" }) |backend|
             try std.testing.expectEqualStrings("profile: stable; registered overrides: none", try format(a, .stable, family, backend, TestEnv{ .glm_pages = "0" }));
     }
+    try std.testing.expectEqualStrings(
+        "profile: stable; registered overrides: TF_NEMOTRON_WIDE_WINDOW=0 (identical, env)",
+        try format(a, .stable, "nemotron_h", "cuda", TestEnv{ .wide_window = "0" }),
+    );
+    try std.testing.expectEqualStrings(
+        "profile: stable; registered overrides: TF_NEMOTRON_EXL3_PACK=set (arithmetic, env)",
+        try format(a, .stable, "nemotron_h", "cuda", TestEnv{ .exl3_pack = "/model-cache/exl3.pack" }),
+    );
+    try std.testing.expectEqualStrings(
+        "profile: stable; registered overrides: TF_NEMOTRON_KV_POOL_TOKENS=524288 (identical, env)",
+        try format(a, .stable, "nemotron_h", "cuda", TestEnv{ .kv_pool_tokens = "524288" }),
+    );
+}
+
+test "profile line: KV pool tokens 0 hidden, invalid shown escaped; EXL3 pack off shown" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings(
+        "profile: stable; registered overrides: none",
+        try format(a, .stable, "nemotron_h", "cuda", TestEnv{ .kv_pool_tokens = "0" }),
+    );
+    const invalid: []const u8 = "5\n\x1b[";
+    const line = try format(a, .stable, "nemotron_h", "cuda", TestEnv{ .kv_pool_tokens = invalid });
+    try std.testing.expect(std.mem.indexOf(u8, line, "TF_NEMOTRON_KV_POOL_TOKENS=5\\x0a\\x1b[ (identical, env)") != null);
+    for (line) |byte| try std.testing.expect(byte >= 0x20 and byte <= 0x7e);
+
+    for ([_][]const u8{ "0", "off", "" }) |raw| {
+        try std.testing.expectEqualStrings(
+            "profile: stable; registered overrides: TF_NEMOTRON_EXL3_PACK=off (arithmetic, env)",
+            try format(a, .stable, "nemotron_h", "cuda", TestEnv{ .exl3_pack = raw }),
+        );
+    }
+    try std.testing.expectEqualStrings(
+        "profile: stable; registered overrides: none",
+        try format(a, .stable, "nemotron_h", "cuda", TestEnv{ .exl3_pack = "auto" }),
+    );
+    try std.testing.expectEqualStrings(
+        "profile: stable; registered overrides: TF_NEMOTRON_EXL3_PACK=set (arithmetic, env)",
+        try format(a, .stable, "nemotron_h", "cuda", TestEnv{ .exl3_pack = "/model-cache/exl3.pack" }),
+    );
+}
+
+test "profile line: a family-detected EXL3 pack is reported instead of none" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const found = [_]p.Detected{.{ .name = "TF_NEMOTRON_EXL3_PACK", .value = "detected", .class = .arithmetic, .source = "model dir" }};
+    try std.testing.expect(p.entry(.TF_NEMOTRON_EXL3_PACK).detected_from != null); // capabilities describes the auto-detection
+    try std.testing.expectEqualStrings(
+        "profile: stable; registered overrides: TF_NEMOTRON_EXL3_PACK=detected (arithmetic, model dir)",
+        try format(a, .stable, "nemotron_h", "cuda", TestEnv{ .detected = &found }),
+    );
+    try std.testing.expectEqualStrings(
+        "profile: stable; registered overrides: none",
+        try format(a, .stable, "qwen3_5", "cuda", TestEnv{ .detected = &found }),
+    );
+}
+
+test "profile line: Nemotron memory floor is an identical environment switch" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings(
+        "profile: stable; registered overrides: TF_NEMOTRON_MEM_FLOOR=0 (identical, env)",
+        try format(a, .stable, "nemotron_h", "cuda", TestEnv{ .mem_floor = "0" }),
+    );
 }

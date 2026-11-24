@@ -1,6 +1,7 @@
 //! The Nemotron CUDA engine (engine.py): weights, kernels and one sequence's buffers; windows and commits.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const platform = @import("sys");
 const cuda = @import("cuda");
 const Config = @import("config.zig").Config;
@@ -39,6 +40,8 @@ pub const Options = struct {
     slide: bool = false, // Sliding Weights asked for: refused for a checkpoint the learner cannot read
     vision: ?@import("cuda_vision.zig").Limits = null, // --vision: the checkpoint's image tower (an omni checkpoint's)
     precision: ?@import("config.zig").Precision = null, // --precision; null: the checkpoint's math where it is built
+    /// An explicit pack path; it must outlive the engine (the engine borrows it, only a detected path is owned).
+    exl3_pack: ?[]const u8 = null,
 };
 
 const prompt_hooks = @import("cuda_prompt_hooks.zig");
@@ -50,7 +53,127 @@ pub const Taps = prompt_hooks.Taps;
 pub const lookahead = 4;
 
 /// Streams a shared window holds at most (their rows together at most state.windowRows).
-pub const max_streams = 8;
+pub const max_streams = 16;
+comptime {
+    std.debug.assert(seq_graphs.shared_max_parts >= max_streams);
+}
+
+fn wideWindow(c: Config, major: c_int, minor: c_int, override: ?[:0]const u8) bool {
+    return major == 12 and minor == 0 and c.format == .mlx and c.latent == 0 and !c.bolt and
+        !(override != null and std.mem.eql(u8, override.?, "0"));
+}
+
+fn logExl3Build(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, c: Config, expert_bytes: u64, mtp_loaded: bool) void {
+    exl3BuildLine(gpa, io, pack, c, expert_bytes, mtp_loaded) catch |err| {
+        if (!builtin.is_test) std.log.err("Nemotron EXL3 build line: {s}", .{@errorName(err)});
+    };
+}
+
+fn exl3BuildLine(gpa: std.mem.Allocator, io: std.Io, pack: []const u8, c: Config, expert_bytes: u64, mtp_loaded: bool) !void {
+    var layers: [@import("config.zig").max_layers]usize = undefined;
+    var count: usize = 0;
+    for (c.kinds[0..c.layers], 0..) |kind, i| if (kind == .moe) {
+        layers[count] = i;
+        count += 1;
+    };
+    const summary = try @import("exl3_pack.zig").summary(gpa, io, pack, c.expert_width, layers[0..count], mtp_loaded);
+    var widths: std.Io.Writer.Allocating = .init(gpa);
+    defer widths.deinit();
+    var first = true;
+    for (summary.widths, 0..) |matrix_count, bits_twice| {
+        if (matrix_count == 0) continue;
+        if (bits_twice % 2 == 0) {
+            try widths.writer.print("{s}{d}:{d}", .{ if (first) "" else ",", bits_twice / 2, matrix_count });
+        } else {
+            try widths.writer.print("{s}{d}.5:{d}", .{ if (first) "" else ",", bits_twice / 2, matrix_count });
+        }
+        first = false;
+    }
+    const widths_text = try widths.toOwnedSlice();
+    defer gpa.free(widths_text);
+    std.log.info("Nemotron EXL3 build: experts {d:.2} GiB in {d} matrices (widths {s}), MTP experts {s} ({d} matrices)", .{ @as(f64, @floatFromInt(expert_bytes)) / (1 << 30), summary.matrices, widths_text, if (summary.mtp_experts) "pack" else "affine", summary.mtp_matrices });
+}
+
+fn wideVerify(c: Config, major: c_int, minor: c_int) bool {
+    return major == 12 and minor == 0 and (c.wide_window or (c.latent > 0 and !c.bolt));
+}
+
+pub const PackSetting = union(enum) { detect, off, path: []const u8 };
+
+/// What `Engine.init` takes from a resolution: the path it loads and the one it owns (freed by deinit).
+pub const PackChoice = struct { path: ?[]const u8, owned: ?[]const u8 };
+
+/// Only a detected pack is the engine's to free; an option or environment path is the caller's.
+pub fn packChoice(option: ?[]const u8, env_raw: ?[]const u8, detected: ?[]const u8) PackChoice {
+    if (option != null) return .{ .path = detected, .owned = null };
+    return switch (packSetting(env_raw)) {
+        .detect => .{ .path = detected, .owned = detected },
+        else => .{ .path = detected, .owned = null },
+    };
+}
+
+/// `auto` or unset detects `<model>/experts`; `0`, `off` and `""` disable; anything else is a path.
+pub fn packSetting(raw: ?[]const u8) PackSetting {
+    const value = raw orelse return .detect;
+    if (std.mem.eql(u8, value, "auto")) return .detect;
+    if (value.len == 0 or std.mem.eql(u8, value, "0") or std.mem.eql(u8, value, "off")) return .off;
+    return .{ .path = value };
+}
+
+pub fn resolveExl3Pack(gpa: std.mem.Allocator, io: std.Io, model_dir: []const u8, configured_option: ?[]const u8, env_raw: ?[]const u8) !?[]const u8 {
+    if (configured_option) |path| return path;
+    switch (packSetting(env_raw)) {
+        .off => return null,
+        .path => |path| return path,
+        .detect => {},
+    }
+    const pack_dir = try std.fs.path.join(gpa, &.{ model_dir, "experts" });
+    errdefer gpa.free(pack_dir);
+    const meta_path = try std.fs.path.join(gpa, &.{ pack_dir, "exl3_experts.json" });
+    defer gpa.free(meta_path);
+    const stat = std.Io.Dir.cwd().statFile(io, meta_path, .{ .follow_symlinks = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => {
+            gpa.free(pack_dir);
+            return null;
+        },
+        else => return err,
+    };
+    if (stat.kind != .file) {
+        gpa.free(pack_dir);
+        return null;
+    }
+    std.log.info("profile: TF_NEMOTRON_EXL3_PACK=detected (arithmetic, model dir)", .{});
+    return pack_dir;
+}
+
+/// Device bytes free now; a failed reading is a warning, never a failed startup.
+pub fn freeBytes(e: *const Engine, when: []const u8) u64 {
+    const info = e.ctx.memInfo() catch |err| {
+        std.log.warn("free device memory {s}: {s}", .{ when, @errorName(err) });
+        return 0;
+    };
+    return @intCast(info.free);
+}
+
+test "wide windows require sm_120 and honor the explicit off override" {
+    var c: Config = undefined;
+    c.latent = 0;
+    c.bolt = false;
+    c.format = .mlx;
+    try std.testing.expect(wideWindow(c, 12, 0, null));
+    try std.testing.expect(!wideWindow(c, 12, 1, null));
+    try std.testing.expect(!wideWindow(c, 12, 0, "0"));
+    c.format = .modelopt;
+    try std.testing.expect(!wideWindow(c, 12, 0, null));
+    c.format = .mlx;
+    c.latent = 1;
+    try std.testing.expect(!wideWindow(c, 12, 0, null));
+    try std.testing.expect(wideVerify(c, 12, 0));
+    c.latent = 0;
+    c.bolt = true;
+    try std.testing.expect(!wideWindow(c, 12, 0, null));
+    try std.testing.expect(!wideVerify(c, 12, 0));
+}
 
 // pinned words: the window's meta row, its ids, its sampled ids, a prompt chunk's ids, then a shared window's streams
 const pin_meta = 0;
@@ -77,6 +200,7 @@ pub const Engine = struct {
     w: weights.Weights,
     b: state.Buffers,
     c: Config,
+    context: usize = default_context,
     max_len: usize,
     nch: usize = 0, // attention chunk programs a row: a captured _chunk variant's NCH covering max_len (bits ignore it)
     pinned: cuda.HostBuffer,
@@ -85,6 +209,11 @@ pub const Engine = struct {
     serial: ?cuda.graph.Exec = null,
     windows: [2][state.max_rows + 1]?cuda.graph.Exec = @splat(@splat(null)), // [greedy, sampled]: argmax or sample.cu
     stats: seq_graphs.Stats = .{},
+    shared_graphs_enabled: bool = false,
+    shared_gen: u64 = 0,
+    shared_epoch: u32 = 0,
+    shared_cache: seq_graphs.SharedCache = .{},
+    shared_capture_warned: bool = false,
     epoch: u32 = 0, // cuda_slide's recapture moves it on: other sequences capture their graphs again
     mask_bits: u64 = 0, // the grammar bits a masked window's graphs read (one place for every single-stream window)
     done: [lookahead]cuda.Event = undefined,
@@ -103,6 +232,11 @@ pub const Engine = struct {
     bound: *state.Seq = undefined, // the sequence the calls act on
     head: ?*Head = null,
     load_seconds: f64 = 0,
+    device_total: u64 = 0,
+    free_before_load: u64 = 0,
+    free_after_load: u64 = 0,
+    free_after_open: u64 = 0,
+    free_after_attach: u64 = 0,
     segments: usize = 1, // Options.segments
     seg: ?segs.Segments = null, // their streams and scratch, made at load (or when setSegments asks for more)
     carve: ?*cuda.Carveout = null, // Options.carveout; it outlives the engine
@@ -121,6 +255,8 @@ pub const Engine = struct {
     load_pending: ?*weights.PendingLoad = null,
     load_has_weights: bool = false,
     load_next: ?*Engine = null,
+    exl3_pack_owned: ?[]const u8 = null,
+    exl3_pack_path: ?[]const u8 = null, // the pack the engine loads, borrowed or owned by exl3_pack_owned
 
     /// Loads the checkpoint into the Python engine's layouts and sizes the caches; `triton_dir` null: our own glue.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, model_dir: []const u8, triton_dir: ?[]const u8, opts: Options) !*Engine {
@@ -129,9 +265,31 @@ pub const Engine = struct {
         const e = try gpa.create(Engine);
         errdefer if (!keep_owner) gpa.destroy(e);
         e.* = .{ .gpa = gpa, .io = io, .ctx = ctx, .stream = undefined, .k = undefined, .w = undefined, .b = undefined, .c = undefined, .max_len = 0, .pinned = undefined, .history = undefined };
+        const shared_graphs = @import("core").profile.get(.TF_NEMOTRON_SHARED_GRAPHS);
+        e.shared_graphs_enabled = shared_graphs != null and std.mem.eql(u8, shared_graphs.?, "1");
         e.trace = platform.c.getenv("TF_SLIDE_TRACE") != null;
         e.c = try Config.read(gpa, io, model_dir);
+        const env_pack = @import("core").profile.get(.TF_NEMOTRON_EXL3_PACK);
+        const detected = try resolveExl3Pack(gpa, io, model_dir, opts.exl3_pack, env_pack);
+        const choice = packChoice(opts.exl3_pack, env_pack, detected);
+        const exl3_pack = choice.path;
+        e.exl3_pack_owned = choice.owned;
+        e.exl3_pack_path = exl3_pack;
+        errdefer if (!keep_owner) if (e.exl3_pack_owned) |path| gpa.free(path);
+        e.c.exl3_pack = exl3_pack != null;
+        if (exl3_pack != null and opts.slide) {
+            std.log.err("TF_NEMOTRON_EXL3_PACK is unsupported with --slide", .{});
+            return error.Exl3PackUnsupported;
+        }
+        if (exl3_pack != null and e.c.latent > 0) {
+            std.log.err("TF_NEMOTRON_EXL3_PACK is unsupported for latent Nemotron models", .{});
+            return error.Exl3PackUnsupported;
+        }
         try latent.place(&e.c);
+        if (exl3_pack != null and e.c.world != 1) {
+            std.log.err("TF_NEMOTRON_EXL3_PACK is unsupported when tp != 1", .{});
+            return error.Exl3PackUnsupported;
+        }
         var load_cache = @import("core").checkpoint.cache.Load.begin(io, e.c.world > 1);
         defer load_cache.deinit();
         if (e.c.rank > 0) return error.RankServesExperts; // ranks past 0 run cuda_worker.serve, not an engine
@@ -140,7 +298,12 @@ pub const Engine = struct {
         if (opts.segments < 1 or opts.segments > segs.MAX) return error.BadSegments;
         e.segments = opts.segments;
         e.carve = opts.carveout;
-        const slots = (opts.context orelse default_context) + state.max_rows;
+        const major = try ctx.attribute(.compute_capability_major);
+        const minor = try ctx.attribute(.compute_capability_minor);
+        const wide_window_override = @import("core").profile.get(.TF_NEMOTRON_WIDE_WINDOW);
+        e.c.wide_window = wideWindow(e.c, major, minor, wide_window_override);
+        e.context = opts.context orelse default_context;
+        const slots = e.context + state.max_rows;
         e.max_len = (slots + state.chunk_keys - 1) / state.chunk_keys * state.chunk_keys;
         e.stream = try cuda.Stream.init(ctx.d, true);
         errdefer if (!keep_owner) e.stream.deinit();
@@ -152,6 +315,8 @@ pub const Engine = struct {
         };
         e.k = try kern.Kernels.load(gpa, io, ctx, triton_dir);
         errdefer if (!keep_owner) e.k.deinit();
+        if (exl3_pack != null) try e.k.loadExl3();
+        e.k.affine.wide_verify = wideVerify(e.c, major, minor);
         if (e.c.format == .modelopt) {
             if (opts.slide) return error.SlideNeedsMlx; // the learner reads MLX 4-bit projections
             try e.k.loadModelopt(ctx);
@@ -181,7 +346,13 @@ pub const Engine = struct {
         }) else chunks;
         // ops() reads e.b, made below; the loader uploads and packs and runs no lane matmul
         const load_ops = e.loadOps();
-        e.w = weights.load(gpa, io, load_ops, model_dir, e.c, mtp, &e.load_pending) catch |err| {
+        const memory_before_load = ctx.memInfo() catch |err| blk: {
+            std.log.warn("device memory before load: {s}", .{@errorName(err)});
+            break :blk cuda.Context.MemInfo{ .free = 0, .total = 0 };
+        };
+        e.device_total = @intCast(memory_before_load.total);
+        e.free_before_load = @intCast(memory_before_load.free);
+        e.w = weights.load(gpa, io, load_ops, model_dir, e.c, mtp, exl3_pack, &e.load_pending) catch |err| {
             if (e.load_pending != null) {
                 keep_owner = true;
                 e.carve = null;
@@ -191,6 +362,8 @@ pub const Engine = struct {
         };
         e.load_has_weights = true;
         errdefer if (!keep_owner) e.w.deinit();
+        e.free_after_load = freeBytes(e, "after load");
+        if (exl3_pack) |pack| logExl3Build(gpa, io, pack, e.c, e.w.experts_bytes, mtp);
         if (opts.vision) |limits| {
             var problem: []const u8 = "";
             e.vision = (@import("cuda_vision.zig").Vision.init(gpa, io, ctx.d, model_dir, limits, &problem) catch |err| {
@@ -311,6 +484,7 @@ pub const Engine = struct {
         load_owner.closeEntry(e.ctx) catch {}; // this engine's context current first, whichever one the caller had
         if (e.tp != null) @import("cuda_worker.zig").end(e) catch {}; // the other ranks leave their job loops
         e.stream.synchronize() catch {};
+        e.invalidateSharedGraphs();
         e.snaps.deinit();
         e.spares.deinit();
         if (e.serial) |*g| g.deinit();
@@ -332,11 +506,13 @@ pub const Engine = struct {
         if (e.vision) |v| v.deinit();
         e.stream.deinit();
         if (e.benchmark_group) |b| e.gpa.free(b);
+        if (e.exl3_pack_owned) |path| e.gpa.free(path);
         e.gpa.destroy(e);
     }
 
     /// The bound sequence's sampling: its rule on the device, which the target and the head draw by (null: greedy).
     pub fn setSampling(e: *Engine, s: ?sampler.Sampling) !void {
+        e.invalidateSharedGraphs();
         e.sampling = sampler.check(s);
         const x = e.sampling orelse return;
         const r = sampler.rule(x);
@@ -365,6 +541,10 @@ pub const Engine = struct {
     }
 
     pub fn freeSeq(e: *Engine, s: *state.Seq) void {
+        if (e.shared_graphs_enabled) {
+            e.stream.synchronize() catch {};
+        }
+        e.invalidateSharedGraphs();
         if (e.bound == s) e.bind(&e.own);
         seq_graphs.free(e.gpa, &s.graphs);
         e.slots &= ~(@as(u64, 1) << @intCast(s.slot));
@@ -387,6 +567,41 @@ pub const Engine = struct {
         e.decide = s.decide;
         if (e.head) |h| h.bindSeq(s);
         e.bound = s;
+    }
+
+    /// Retire shared graphs before sequence lifecycle or sampling arguments change.
+    pub fn invalidateSharedGraphs(e: *Engine) void {
+        e.shared_cache.clear();
+        e.shared_gen +%= 1;
+    }
+
+    fn sharedKey(e: *const Engine, parts: []const Shared, parts_f: []const Seg) seq_graphs.SharedKey {
+        var key: seq_graphs.SharedKey = .{ .len = parts.len, .epoch = e.epoch, .generation = e.shared_gen };
+        for (parts, parts_f, 0..) |part, seg, index| {
+            key.parts[index] = .{ .seq = @intFromPtr(part.seq), .rows = seg.rows, .sampled = seg.sampled, .slot = seg.slot, .untaught = seg.untaught };
+        }
+        return key;
+    }
+
+    fn recordShared(e: *Engine, parts_f: []const Seg) !cuda.graph.Exec {
+        const t0 = std.Io.Clock.awake.now(e.io);
+        try cuda.graph.beginCapture(e.stream, .thread_local);
+        e.forward(null).windowSegs(parts_f) catch |err| {
+            if (cuda.graph.endCapture(e.stream)) |captured| {
+                var captured_graph = captured;
+                captured_graph.deinit();
+            } else |_| {}
+            return err;
+        };
+        var graph = try cuda.graph.endCapture(e.stream);
+        defer graph.deinit();
+        var exec = try graph.instantiate();
+        errdefer exec.deinit();
+        try exec.upload(e.stream);
+        try e.stream.synchronize();
+        e.stats.captures += 1;
+        e.stats.capture_ns += @intCast(std.Io.Clock.awake.now(e.io).toNanoseconds() - t0.toNanoseconds());
+        return exec;
     }
 
     /// Rows the bound sequence's caches hold: the window, or a paged sequence's pages.
@@ -510,7 +725,41 @@ pub const Engine = struct {
             row0 += p.rows;
         }
         try e.copied.record(e.stream);
-        try e.forward(null).windowSegs(parts_f[0..parts.len]);
+        if (e.shared_graphs_enabled) {
+            if (e.shared_epoch != e.epoch) {
+                e.invalidateSharedGraphs();
+                e.shared_epoch = e.epoch;
+            }
+            const f = e.forward(null);
+            const eligible = f.dump == null and !f.hasLessons() and e.vision == null and e.tp == null and blk: {
+                for (parts_f[0..parts.len]) |seg| if (seg.mask.bits != 0) break :blk false;
+                break :blk true;
+            };
+            if (eligible) {
+                const key = e.sharedKey(parts, parts_f[0..parts.len]);
+                if (e.shared_cache.find(key)) |exec| {
+                    e.stats.shared_hits += 1;
+                    e.stats.replays += 1;
+                    try exec.launchOn(e.stream);
+                } else if (e.recordShared(parts_f[0..parts.len])) |exec| {
+                    e.shared_cache.insert(key, exec);
+                    const cached = e.shared_cache.find(key).?;
+                    e.stats.shared_captures += 1;
+                    try cached.launchOn(e.stream);
+                } else |err| {
+                    if (!e.shared_capture_warned) {
+                        std.log.warn("Nemotron shared graph capture failed: {s}; shared-window graphs disabled for this engine (eager windows from now on)", .{@errorName(err)});
+                        e.shared_capture_warned = true;
+                    }
+                    e.shared_graphs_enabled = false;
+                    try e.forward(null).windowSegs(parts_f[0..parts.len]);
+                }
+            } else {
+                try e.forward(null).windowSegs(parts_f[0..parts.len]);
+            }
+        } else {
+            try e.forward(null).windowSegs(parts_f[0..parts.len]);
+        }
         for (parts, 0..) |p, k| try e.ops().download(std.mem.sliceAsBytes(host[k * window_words + pin_sampled ..][0..p.rows]), views[k].sampled);
         try e.sampled_ready.record(e.stream);
         for (parts) |p| {
@@ -573,4 +822,80 @@ pub const Engine = struct {
 pub fn seconds(io: std.Io, since: std.Io.Timestamp) f64 {
     const now = std.Io.Clock.awake.now(io);
     return @as(f64, @floatFromInt(now.toNanoseconds() - since.toNanoseconds())) / 1e9;
+}
+
+test "EXL3 pack setting: detect, auto, off values and a file named experts" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "experts", .default_dir);
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    try std.testing.expect((try resolveExl3Pack(a, io, dir, null, null)) == null);
+    try std.testing.expectEqualStrings("environment-pack", (try resolveExl3Pack(a, io, dir, "environment-pack", "off")).?);
+
+    const metadata = try tmp.dir.createFile(io, "experts/exl3_experts.json", .{});
+    metadata.close(io);
+    const expected = try std.fs.path.join(a, &.{ dir, "experts" });
+    defer a.free(expected);
+    const auto = (try resolveExl3Pack(a, io, dir, null, null)).?;
+    defer a.free(auto);
+    try std.testing.expectEqualStrings(expected, auto);
+    const auto_setting = (try resolveExl3Pack(a, io, dir, null, "auto")).?;
+    defer a.free(auto_setting);
+    try std.testing.expectEqualStrings(expected, auto_setting);
+
+    // an explicit option path wins over an off or path environment value
+    try std.testing.expectEqualStrings("explicit", (try resolveExl3Pack(a, io, dir, "explicit", "off")).?);
+    try std.testing.expectEqualStrings("explicit", (try resolveExl3Pack(a, io, dir, "explicit", "/some/pack")).?);
+
+    // the identity control: detection supplies the path and the ownership, and that is the flag init sets
+    var c: Config = undefined;
+    const auto_choice = packChoice(null, null, auto);
+    c.exl3_pack = auto_choice.path != null;
+    try std.testing.expect(auto_choice.path != null);
+    try std.testing.expect(auto_choice.owned != null); // an auto-detected path is the engine's to free
+    try std.testing.expect(c.exl3_pack);
+    const env_only = try resolveExl3Pack(a, io, dir, null, "environment-pack");
+    try std.testing.expectEqualStrings("environment-pack", env_only.?);
+    const env_choice = packChoice(null, "environment-pack", env_only);
+    try std.testing.expect(env_choice.path != null);
+    try std.testing.expect(env_choice.owned == null); // an environment path belongs to the caller
+    for ([_][]const u8{ "0", "off", "" }) |raw| {
+        const chosen = try resolveExl3Pack(a, io, dir, null, raw);
+        const off = packChoice(null, raw, chosen);
+        c.exl3_pack = off.path != null;
+        try std.testing.expect(chosen == null);
+        try std.testing.expect(off.owned == null);
+        try std.testing.expect(!c.exl3_pack);
+    }
+
+    // a regular file named experts does not make a pack, and neither does a directory named exl3_experts.json
+    try tmp.dir.createDir(io, "plain", .default_dir);
+    const plain = try tmp.dir.realPathFileAlloc(io, "plain", a);
+    defer a.free(plain);
+    const plain_file = try tmp.dir.createFile(io, "plain/experts", .{});
+    plain_file.close(io);
+    try std.testing.expect((try resolveExl3Pack(a, io, plain, null, null)) == null);
+    try tmp.dir.createDirPath(io, "odd/experts/exl3_experts.json");
+    const odd = try tmp.dir.realPathFileAlloc(io, "odd", a);
+    defer a.free(odd);
+    try std.testing.expect((try resolveExl3Pack(a, io, odd, null, null)) == null);
+
+    // a symlink to a regular file is the pack file too
+    try tmp.dir.createDirPath(io, "linked/experts");
+    const real = try tmp.dir.createFile(io, "linked/experts/real.json", .{});
+    real.close(io);
+    tmp.dir.symLink(io, "real.json", "linked/experts/exl3_experts.json", .{}) catch |err| {
+        if (err == error.PermissionDenied and builtin.os.tag == .windows) return error.SkipZigTest;
+        return err;
+    };
+    const linked = try tmp.dir.realPathFileAlloc(io, "linked", a);
+    defer a.free(linked);
+    const linked_expected = try std.fs.path.join(a, &.{ linked, "experts" });
+    defer a.free(linked_expected);
+    const linked_pack = (try resolveExl3Pack(a, io, linked, null, null)).?;
+    defer a.free(linked_pack);
+    try std.testing.expectEqualStrings(linked_expected, linked_pack);
 }

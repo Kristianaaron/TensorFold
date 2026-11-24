@@ -198,6 +198,8 @@ pub const Info = struct {
     policy: []const u8 = "",
     /// A line the server prints once at startup (the engine's memory plan); empty: none.
     startup: []const u8 = "",
+    /// Values a family detected at load rather than read from the environment (the startup profile line reports them).
+    detected: []const profile.Detected = &.{},
     /// A prompt-only request (max_tokens 0) keeps its end state: the server prefills each reply for the next turn.
     warm_turns: bool = false,
     /// The engine decodes plain whatever a request asks: no drafter loaded, or this chip is faster plain.

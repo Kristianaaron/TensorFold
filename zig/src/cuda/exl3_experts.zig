@@ -37,7 +37,7 @@ pub const Layer = struct {
     shared_input: bool = false, // the loader verified identical gate/up input scales across every expert
     gu_stride: usize = 0, // gate/up trellis row stride in tiles (0: contiguous per projection)
     limit: f32 = 0, // the SwiGLU clamp (0: none)
-    act_mode: i32 = 0, // 0: GLM's bf16 roundings (the route RED-SNOW runs), 1: fp32, 2: SwiGLU-OAI (Grouped only)
+    act_mode: i32 = 0, // 0: GLM's bf16 roundings, 1: fp32, 2: SwiGLU-OAI, 3: squared ReLU of one up projection; gate holds it, up aliases gate
     alpha: f32 = 0, // SwiGLU-OAI's sigmoid scale (act_mode 2)
 };
 
@@ -53,9 +53,9 @@ pub fn plan(k: usize, n: usize, gateup: bool) !u32 {
 /// One call's buffers (exl3/experts.py Scratch), laid out in scratch()'s order, each 256-byte aligned.
 pub const Scratch = struct {
     xg: u64, // fp16 [P, D], the rotated gate inputs
-    xu: u64, // fp16 [P, D], the rotated up inputs
+    xu: u64, // fp16 [P, D], zero bytes when squared ReLU uses one matrix
     xd: u64, // fp16 [P, I], the rotated gate and up outputs (the down inputs)
-    z: u64, // fp32, gate and up write 2 * sk_gu * P * I partials, down sk_d * P * D
+    z: u64, // fp32, gate/up write mats * sk_gu * P * I partials, down sk_d * P * D
     y: u64, // fp32 [P, D], the per-slot outputs
     ids: u64, // int32 [min(P, E)], distinct routed experts in id order
     count: u64, // int32 [1]
@@ -70,8 +70,9 @@ pub fn scratchBytes(l: Layer, rows: usize, slots: usize) !usize {
     const d_sk = try plan(l.width, l.dims, false);
     const p = rows * slots;
     const maxu = @min(p, l.experts);
-    return align256(p * l.dims * 2) + align256(p * l.dims * 2) + align256(p * l.width * 2) +
-        align256(@max(2 * g_sk * l.width, d_sk * l.dims) * p * 4) + align256(p * l.dims * 4) +
+    const mats: usize = if (l.act_mode == 3) 1 else 2;
+    return align256(p * l.dims * 2) + align256(if (mats == 1) 0 else p * l.dims * 2) + align256(p * l.width * 2) +
+        align256(@max(mats * g_sk * l.width, d_sk * l.dims) * p * 4) + align256(p * l.dims * 4) +
         align256(maxu * 4) + 256 + align256(maxu * rows * 4);
 }
 
@@ -85,6 +86,7 @@ pub fn scratch(base: u64, l: Layer, rows: usize, slots: usize) !Scratch {
     const g_sk = try plan(l.dims, l.width, true);
     const d_sk = try plan(l.width, l.dims, false);
     const maxu = @min(p, l.experts);
+    const mats: usize = if (l.act_mode == 3) 1 else 2;
     var at = base;
     const take = struct {
         fn f(a: *u64, bytes: usize) u64 {
@@ -94,9 +96,9 @@ pub fn scratch(base: u64, l: Layer, rows: usize, slots: usize) !Scratch {
         }
     }.f;
     const xg = take(&at, p * l.dims * 2);
-    const xu = take(&at, p * l.dims * 2);
+    const xu = take(&at, if (mats == 1) 0 else p * l.dims * 2);
     const xd = take(&at, p * l.width * 2);
-    const z = take(&at, @max(2 * g_sk * l.width, d_sk * l.dims) * p * 4);
+    const z = take(&at, @max(mats * g_sk * l.width, d_sk * l.dims) * p * 4);
     const y = take(&at, p * l.dims * 4);
     const ids = take(&at, maxu * 4);
     const count = take(&at, 4);
@@ -160,7 +162,8 @@ pub const Experts = struct {
         std.debug.assert(rows >= 1 and rows <= sc.rows);
         std.debug.assert(slots >= 1 and slots <= 32);
         std.debug.assert(l.experts >= 1 and l.experts <= 4096);
-        if (l.act_mode != 0 and l.act_mode != 1) return error.BadExperts; // SwiGLU-OAI runs through Grouped only
+        if (l.act_mode != 0 and l.act_mode != 1 and l.act_mode != 3) return error.BadExperts;
+        const mats: usize = if (l.act_mode == 3) 1 else 2;
         const g_sk = try plan(d, w, true);
         const d_sk = try plan(w, d, false);
         const p = rows * slots;
@@ -195,7 +198,7 @@ pub const Experts = struct {
         r.add(i32d(d));
         r.add(i32d(slots));
         r.add(i32d(l.experts));
-        try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
+        try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = @intCast(mats) }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
 
         var g: launch_.Args = .{};
         g.add(sc.xg);
@@ -215,11 +218,11 @@ pub const Experts = struct {
         g.add(i32d(rows));
         g.add(i32d(slots));
         g.add(i32d(maxu));
-        g.add(@as(i32, 2));
+        g.add(i32d(mats));
         g.add(i32d(l.gu_stride));
         g.add(@as(i32, 0));
         g.add(@as(i32, -1));
-        try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(2 * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
+        try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(mats * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
 
         var ep: launch_.Args = .{};
         ep.add(sc.z);
@@ -282,6 +285,8 @@ test "the plan matches experts.py's for known shapes" {
     try std.testing.expectEqual(@as(u32, 4), try plan(512, 256, true));
     try std.testing.expectEqual(@as(u32, 1), try plan(256, 512, false));
     try std.testing.expectError(error.TileNotBuilt, plan(300, 256, true));
+    try std.testing.expectEqual(@as(u32, 1), try plan(1920, 2688, false));
+    try std.testing.expectEqual(@as(u32, 2), try plan(2688, 1920, true));
 }
 
 test "the scratch layout is 256-aligned and covered by scratchBytes" {
@@ -316,4 +321,15 @@ test "the scratch layout is 256-aligned and covered by scratchBytes" {
     try std.testing.expectEqual(@as(u64, 0), sc.count % 256);
     try std.testing.expectEqual(@as(u64, 0), sc.members % 256);
     try std.testing.expectEqual(@as(usize, @intFromPtr(&buf) + bytes), sc.members + @as(usize, 9) * 64 * 4);
+
+    var relu = l;
+    relu.act_mode = 3;
+    const relu_bytes = try scratchBytes(relu, 64, 8);
+    const relu_sc = try scratch(@intFromPtr(&buf), relu, 64, 8);
+    const pairs_n = @as(usize, 64 * 8);
+    const g_sk = try plan(relu.dims, relu.width, true);
+    const d_sk = try plan(relu.width, relu.dims, false);
+    try std.testing.expectEqual(relu_sc.xd, relu_sc.xu);
+    try std.testing.expectEqual(align256(@max(g_sk * relu.width, d_sk * relu.dims) * pairs_n * 4), @as(usize, @intCast(relu_sc.y - relu_sc.z)));
+    try std.testing.expectEqual(@as(usize, @intFromPtr(&buf) + relu_bytes), relu_sc.members + @as(usize, 9) * 64 * 4);
 }

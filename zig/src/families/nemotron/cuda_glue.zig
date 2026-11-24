@@ -70,7 +70,7 @@ fn cdiv(a: usize, b: usize) usize {
 pub const MambaSeg = struct { proj: u64, base: u64, raw: u64, xc: u64, dt: u64, state: u64, meta: u64, y: u64, rows: usize };
 
 /// Streams one conv or scan launch takes (nemotron_mamba.cu's MAXSEG).
-pub const max_segs = 8;
+pub const max_segs = 16;
 
 const ConvSegs = extern struct { p: [max_segs]u64, base: [max_segs]u64, raw: [max_segs]u64, xc: [max_segs]u64, meta: [max_segs]u64, r: [max_segs]c_int };
 const ScanSegs = extern struct { p: [max_segs]u64, xc: [max_segs]u64, dt: [max_segs]u64, s: [max_segs]u64, meta: [max_segs]u64, y: [max_segs]u64, r: [max_segs]c_int };

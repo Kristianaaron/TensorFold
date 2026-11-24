@@ -50,7 +50,7 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
     ttile<MATS>(warp * TMT, cb, mat, nt_unused);
     const int chunks = K / TBK;
     const uint32_t* T0 = reinterpret_cast<const uint32_t*>(tp0[e]);
-    const uint32_t* T1 = reinterpret_cast<const uint32_t*>(tp1[e]);
+    const uint32_t* T1 = MATS == 2 ? reinterpret_cast<const uint32_t*>(tp1[e]) : T0;
     const int nblocks = (cnt + 15) >> 4;   // 16-member blocks in use
 #pragma unroll
     for (int i = 0; i < TMT; ++i)
@@ -63,9 +63,9 @@ __device__ __forceinline__ void tmain(const half* __restrict__ X0, const half* _
         const int k0 = chunk * TBK;
         for (int idx = threadIdx.x; idx < XR * (TBK / 8); idx += TT) {
             const int m = idx / (TPM * (TBK / 8)), rem = idx % (TPM * (TBK / 8)), i = rem / (TBK / 8), j = rem % (TBK / 8);
-            if (i >= nblocks * 16) continue;   // a 16-member block without a member: never read
+            if (i >= nblocks * 16 || (MATS == 1 && m != 0)) continue;   // a 16-member block without a member: never read
             const int r = rows_sh[i];
-            const half* src = (m ? X1 : X0) + (size_t)(r < 0 ? 0 : (r / xdiv)) * K + k0 + j * 8;
+            const half* src = (MATS == 2 && m ? X1 : X0) + (size_t)(r < 0 ? 0 : (r / xdiv)) * K + k0 + j * 8;
             cp_async16(dst + ((size_t)m * TPM + i) * TXS + j * 8, src, r >= 0);
         }
         uint32_t* wdst = reinterpret_cast<uint32_t*>(dst + (size_t)XR * TXS);
@@ -135,7 +135,7 @@ __device__ __forceinline__ void tspill(float* E, int ES, int col0, const float (
         }
 }
 
-template <int XR>
+template <int MATS, int XR>
 __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half* __restrict__ Xu, const uint64_t* __restrict__ Tg,
         const uint64_t* __restrict__ Tu, const int* __restrict__ items, const int* __restrict__ counts, const int* __restrict__ members,
         const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, half* __restrict__ xd,
@@ -147,10 +147,10 @@ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half*
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     float acc[TMT][TNB][4];
-    tmain<2, XR>(Xg, Xu, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
+    tmain<MATS, XR>(Xg, Xu, Tg, Tu, rows_sh, cnt, e, K, N >> 4, cb, xdiv, reinterpret_cast<half*>(smem_raw), acc);
     float* Eg = reinterpret_cast<float*>(smem_raw);
     int mat, nt;
-    ttile<2>(warp * TMT, cb, mat, nt);
+    ttile<MATS>(warp * TMT, cb, mat, nt);
     const int col0 = (nt - cb * 8) * 16;
     const int n = cb * 128 + 4 * lane;
     for (int hf = 0; hf < 2 && hf * TPH < cnt; ++hf) {
@@ -163,21 +163,27 @@ __device__ __forceinline__ void tgateup(const half* __restrict__ Xg, const half*
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 gv[j] = Eg[(size_t)i * GU_ES + 4 * lane + j];
-                uv[j] = Eg[(size_t)(TPH + i) * GU_ES + 4 * lane + j];
+                uv[j] = MATS == 2 ? Eg[(size_t)(TPH + i) * GU_ES + 4 * lane + j] : 0.f;
             }
             fwht128(gv, lane);
-            fwht128(uv, lane);
+            if (MATS == 2) fwht128(uv, lane);
             float v[4];
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                float gg = gv[j] * HAD_SCALE * __half2float(svh_g[(size_t)e * N + n + j]);
-                float uu = uv[j] * HAD_SCALE * __half2float(svh_u[(size_t)e * N + n + j]);
-                if (act_mode == 0) { gg = bf16r(gg); uu = bf16r(uu); }
-                if (limit > 0) { gg = upTo(gg, limit); uu = within(uu, limit); }
-                float act = gg / (1.f + expf(-gg));
-                if (act_mode == 0) act = bf16r(act);
-                act *= uu;
-                if (act_mode == 0) act = bf16r(act);
+                float act;
+                if (act_mode == 3) {
+                    const float h = gv[j] * HAD_SCALE * __half2float(svh_g[(size_t)e * N + n + j]);
+                    act = h > 0.f ? h * h : 0.f;
+                } else {
+                    float gg = gv[j] * HAD_SCALE * __half2float(svh_g[(size_t)e * N + n + j]);
+                    float uu = uv[j] * HAD_SCALE * __half2float(svh_u[(size_t)e * N + n + j]);
+                    if (act_mode == 0) { gg = bf16r(gg); uu = bf16r(uu); }
+                    if (limit > 0) { gg = upTo(gg, limit); uu = within(uu, limit); }
+                    act = gg / (1.f + expf(-gg));
+                    if (act_mode == 0) act = bf16r(act);
+                    act *= uu;
+                    if (act_mode == 0) act = bf16r(act);
+                }
                 v[j] = act * __half2float(suh_d[(size_t)e * N + n + j]);
             }
             fwht128(v, lane);

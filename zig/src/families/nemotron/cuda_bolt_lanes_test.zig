@@ -4,9 +4,9 @@ const lanes = @import("lanes");
 const Cuda = @import("cuda_lanes.zig").Cuda;
 const Engine = @import("cuda_engine.zig").Engine;
 const a = std.testing.allocator;
-const Result = struct { tokens: [4][24]u32, proposed: u64, verified: u64, accepted: u64, rounds: u64, stream_rounds: u64 };
+const Result = struct { tokens: [16][24]u32, proposed: u64, verified: u64, accepted: u64, rounds: u64, stream_rounds: u64 };
 
-fn run(drafts: bool, global: bool) !Result {
+fn run(drafts: bool, global: bool, count: usize) !Result {
     var e: Engine = undefined;
     e.c.latent = 128;
     var adapter: Cuda = undefined;
@@ -26,8 +26,8 @@ fn run(drafts: bool, global: bool) !Result {
     defer target.deinit();
     var clock: lanes.fake.FixedClock = .{};
     var core = lanes.Engine.init(a, &cfg, target.backend(), clock.clock());
-    var streams: [4]lanes.Stream = undefined;
-    var proposers: [4]lanes.SuffixLookup = undefined;
+    var streams: [16]lanes.Stream = undefined;
+    var proposers: [16]lanes.SuffixLookup = undefined;
     var live: usize = 0;
     defer {
         core.deinit();
@@ -36,7 +36,7 @@ fn run(drafts: bool, global: bool) !Result {
             p.deinit();
         }
     }
-    for (&streams, &proposers) |*s, *p| {
+    for (streams[0..count], proposers[0..count]) |*s, *p| {
         p.* = try lanes.SuffixLookup.init(a, .{ .min_match = 6 });
         s.* = lanes.Stream.init(a, .{ .id = "bolt", .prompt = &prompt, .max_new = 24, .drafts = drafts, .proposer = p.proposer(), .loop_guard = false }) catch |err| {
             p.deinit();
@@ -46,8 +46,8 @@ fn run(drafts: bool, global: bool) !Result {
         try core.addStream(s);
     }
     while (core.activeCount() > 0) try core.step();
-    var result: Result = .{ .tokens = undefined, .proposed = 0, .verified = 0, .accepted = 0, .rounds = target.rounds, .stream_rounds = 0 };
-    for (streams, proposers, &result.tokens) |s, p, *out| {
+    var result: Result = .{ .tokens = std.mem.zeroes([16][24]u32), .proposed = 0, .verified = 0, .accepted = 0, .rounds = target.rounds, .stream_rounds = 0 };
+    for (streams[0..count], proposers[0..count], result.tokens[0..count]) |s, p, *out| {
         try std.testing.expectEqual(@as(usize, 24), s.emitted().len);
         @memcpy(out, s.emitted());
         result.proposed += @intCast(p.proposed_tokens);
@@ -59,9 +59,9 @@ fn run(drafts: bool, global: bool) !Result {
 }
 
 test "four latent streams share rounds with real copy proposals and plain replies match" {
-    const drafted = try run(true, true);
-    const plain = try run(false, true);
-    const disabled = try run(true, false);
+    const drafted = try run(true, true, 4);
+    const plain = try run(false, true, 4);
+    const disabled = try run(true, false, 4);
     try std.testing.expect(drafted.proposed > 0);
     try std.testing.expect(drafted.verified > 0);
     try std.testing.expect(drafted.accepted <= drafted.verified);
@@ -72,4 +72,10 @@ test "four latent streams share rounds with real copy proposals and plain replie
     try std.testing.expect(disabled.stream_rounds > disabled.rounds);
     try std.testing.expectEqual(plain.tokens, drafted.tokens);
     try std.testing.expectEqual(plain.tokens, disabled.tokens);
+}
+
+test "sixteen streams produce the same tokens as solo runs" {
+    const shared = try run(false, false, 16);
+    const solo = try run(false, false, 1);
+    for (shared.tokens) |tokens| try std.testing.expectEqual(solo.tokens[0], tokens);
 }

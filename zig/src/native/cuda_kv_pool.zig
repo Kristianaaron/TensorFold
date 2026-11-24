@@ -152,13 +152,29 @@ fn fits(comptime F: type, loaded: anytype, o: api.Open, room: u64, window: u64, 
 }
 
 /// The pool beside the engine's own sequence (in `model`: a window, or on pages its fixed part); null: see `problem`.
-pub fn plan(comptime F: type, a: Allocator, l: kv_pool.Layout, room: u64, o: api.Open, window: u64, problem: *[]const u8, host_mode: bool, engine_paged: bool, kept_ppm: u32) !?Plan {
+pub fn plan(comptime F: type, a: Allocator, l: kv_pool.Layout, room: u64, o: api.Open, window: u64, problem: *[]const u8, host_mode: bool, engine_paged: bool, kept_ppm: u32, cap_pages: u64) !?Plan {
     const rows: u64 = if (comptime @hasDecl(F, "window_rows")) F.window_rows else 0;
     const want = if (host_mode) 0 else budget.cacheBytes(o.prompt_cache_gib, std.math.maxInt(u64), 0);
-    return kv_pool.plan(l, .{ .room = room, .engine = 0, .lanes = o.lanes, .fixed = o.lanes_fixed, .cache = want, .snaps = named(o), .window = window + rows, .engine_paged = engine_paged, .kept_ppm = if (host_mode) 0 else kept_ppm, .asked = o.prompt_cache_gib != null }) catch |e| {
+    const b: kv_pool.Budget = .{ .room = room, .engine = 0, .lanes = o.lanes, .fixed = o.lanes_fixed, .cache = want, .snaps = named(o), .window = window + rows, .engine_paged = engine_paged, .kept_ppm = if (host_mode) 0 else kept_ppm, .asked = o.prompt_cache_gib != null, .cap_pages = cap_pages };
+    return kv_pool.plan(l, b) catch |e| {
         problem.* = switch (e) {
             error.NoStream => if (engine_paged) try std.fmt.allocPrint(a, "the CUDA memory budget fits no stream beside the model: one at a {d}-token window takes {d:.2} GiB of KV pages, and the budget leaves {d:.2} GiB", .{ window, toGib(l.pages(window + rows) * l.pageBytes()), toGib(room) }) else "the CUDA memory budget fits no stream beside the model",
             error.TooMany => try std.fmt.allocPrint(a, "--parallel {d} needs {d:.2} GiB for its other streams' fixed parts, state runs and a page each, and the CUDA memory budget leaves {d:.2} GiB: serve fewer, or free device memory", .{ o.lanes, toGib((o.lanes - 1) * (l.fixed_bytes + (1 + l.runPages()) * l.pageBytes())), toGib(room) }),
+            error.PoolCapTooSmall, error.PoolBelowCap => blk: {
+                var without = b;
+                without.cap_pages = 0;
+                const left: ?Plan = kv_pool.plan(l, without) catch null;
+                const budget_pages: u64 = if (left) |p| @intCast(p.room_pages) else 0;
+                const window_pages: u64 = if (left) |p| @intCast(p.most_pages) else 0;
+                const kept_pages: u64 = if (left) |p| p.kept / l.pageBytes() else 0;
+                const own_pages: u64 = if (engine_paged) @intCast(l.pages(window + rows)) else 0;
+                const minimum = own_pages + @as(u64, o.lanes - 1) * @as(u64, 1 + l.runPages()) + kept_pages;
+                if (e == error.PoolCapTooSmall)
+                    break :blk try std.fmt.allocPrint(a, "TF_NEMOTRON_KV_POOL_TOKENS asks for {d} pages ({d} tokens), the plan needs at least {d} pages ({d} tokens), and the CUDA memory budget leaves {d} pages ({d} tokens): lower the token count or free device memory", .{ cap_pages, cap_pages * @as(u64, l.page_tokens), minimum, minimum * @as(u64, l.page_tokens), budget_pages, budget_pages * @as(u64, l.page_tokens) });
+                if (window_pages < budget_pages)
+                    break :blk try std.fmt.allocPrint(a, "TF_NEMOTRON_KV_POOL_TOKENS asks for {d} pages ({d} tokens), but {d} streams at a {d}-token window hold at most {d} pages ({d} tokens): lower the token count or the window", .{ cap_pages, cap_pages * @as(u64, l.page_tokens), o.lanes, window, window_pages, window_pages * @as(u64, l.page_tokens) });
+                break :blk try std.fmt.allocPrint(a, "TF_NEMOTRON_KV_POOL_TOKENS asks for {d} pages ({d} tokens), but the CUDA memory budget leaves {d} pages ({d} tokens): lower the token count or free device memory", .{ cap_pages, cap_pages * @as(u64, l.page_tokens), budget_pages, budget_pages * @as(u64, l.page_tokens) });
+            },
         };
         return null;
     };
@@ -287,11 +303,11 @@ test "kv pages: an engine whose own rows are pages plans a window of them first,
     const l: kv_pool.Layout = .{ .fixed_bytes = 180 << 20, .token_bytes = 13_056, .page_tokens = 512, .snap_bytes = 0 };
     const o: api.Open = .{ .dir = "", .model_type = "g", .lanes = 4, .prompt_cache_gib = 4 };
     try std.testing.expect(enginePaged(.{ .layout = @as(?kv_pool.Layout, l), .engine_paged = true }) and !enginePaged(.{ .layout = @as(?kv_pool.Layout, l) }));
-    const p = (try plan(Owned, a, l, 40 << 30, o, 8192, &problem, false, true, 0)).?;
+    const p = (try plan(Owned, a, l, 40 << 30, o, 8192, &problem, false, true, 0, 0)).?;
     try std.testing.expectEqual(@as(u32, 4), p.lanes);
     try std.testing.expectEqual(@as(usize, 4 * 17), p.pages); // every stream at most 8,192 rows and a verify window: 17 pages
     const floor = 17 * l.pageBytes();
-    try std.testing.expectEqual(@as(?Plan, null), try plan(Owned, a, l, floor - 1, o, 8192, &problem, false, true, 0));
+    try std.testing.expectEqual(@as(?Plan, null), try plan(Owned, a, l, floor - 1, o, 8192, &problem, false, true, 0, 0));
     try std.testing.expect(std.mem.indexOf(u8, problem, "8192-token window") != null);
     const shown = (try text(Owned, a, 180 << 20, l, p, true, false, 8192, .{ .snaps = 0, .copied = 4 << 30, .snap_bytes = 0 }, false))[0];
     try std.testing.expectEqualStrings("the engine's own and 3 more taking 68 pages of 512 rows (0.42 GiB) as they need them (enough for 4 at a 8192-token window), 180 MiB fixed each", shown);
@@ -363,7 +379,44 @@ test "KV admission: a refusal prices the running states beside the fixed part an
     var problem: []const u8 = "";
     const l: kv_pool.Layout = .{ .fixed_bytes = 1 << 30, .token_bytes = 1 << 28, .page_tokens = 4, .snap_bytes = 1, .run_bytes = 1 << 30 };
     const o: api.Open = .{ .dir = "", .model_type = "n", .lanes = 2, .lanes_fixed = true, .prompt_cache_gib = 0 };
-    try std.testing.expectEqual(@as(?Plan, null), try plan(struct {}, arena.allocator(), l, 2 << 30, o, 8, &problem, false, false, 0));
+    try std.testing.expectEqual(@as(?Plan, null), try plan(struct {}, arena.allocator(), l, 2 << 30, o, 8, &problem, false, false, 0, 0));
     try std.testing.expect(std.mem.indexOf(u8, problem, "needs 3.00 GiB") != null);
     try std.testing.expect(std.mem.indexOf(u8, problem, "state runs") != null);
+}
+
+const AttachFake = struct {
+    var streams: u32 = 0;
+    var pages: usize = 0;
+    pub fn attach(_: *anyopaque, s: u32, p: usize) !void {
+        const Self = @This();
+        Self.streams = s;
+        Self.pages = p;
+    }
+};
+
+test "the planned page count reaches the family's attach unchanged" {
+    var context: u8 = 0;
+    const l: kv_pool.Layout = .{ .fixed_bytes = 64 << 20, .token_bytes = 7 << 10, .page_tokens = 512, .snap_bytes = 48 << 20 };
+    const o: api.Open = .{ .dir = "", .model_type = "n", .lanes = 4 };
+    var problem: []const u8 = "";
+    const planned = (try plan(AttachFake, std.testing.allocator, l, 40 << 30, o, 8192, &problem, false, true, 0, 0)).?;
+    try std.testing.expect(try attach(AttachFake, std.testing.allocator, @ptrCast(&context), planned, &problem));
+    try std.testing.expectEqual(planned.lanes - 1, AttachFake.streams);
+    try std.testing.expectEqual(planned.pages, AttachFake.pages);
+}
+
+test "a cap refusal names the window bound when it binds, the budget otherwise, and the floor below both" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const l: kv_pool.Layout = .{ .fixed_bytes = 0, .token_bytes = 1, .page_tokens = 512, .snap_bytes = 0 };
+    const o: api.Open = .{ .dir = "", .model_type = "n", .lanes = 4, .prompt_cache_gib = 0 }; // no cache: the default 16 GiB would take the room
+    var problem: []const u8 = "";
+    try std.testing.expectEqual(@as(?Plan, null), try plan(struct {}, a, l, 1000 * 512, o, 512, &problem, false, false, 0, 4));
+    try std.testing.expect(std.mem.indexOf(u8, problem, "at most 3 pages") != null);
+    try std.testing.expect(std.mem.indexOf(u8, problem, "4 streams at a 512-token window") != null);
+    try std.testing.expectEqual(@as(?Plan, null), try plan(struct {}, a, l, 1000 * 512, o, 0, &problem, false, false, 0, 1001));
+    try std.testing.expect(std.mem.indexOf(u8, problem, "memory budget leaves 1000 pages") != null);
+    try std.testing.expectEqual(@as(?Plan, null), try plan(struct {}, a, l, 1000 * 512, o, 0, &problem, false, false, 0, 2));
+    try std.testing.expect(std.mem.indexOf(u8, problem, "needs at least 3 pages") != null);
 }

@@ -29,7 +29,7 @@ pub const Attention = struct { qkv: QLinear, o: QLinear, o_rest: u64 = 0, adapte
 /// The pocket kernels' neurons (config's pocket): input weights and outputs, [n, D] fp32 each, from the 4-bit codes.
 pub const Pocket = kern.Pocket;
 /// The shared expert's down projection rest in two halves (experts E and E + 1); its learned change reads both.
-pub const MoE = struct { router: u64, bias: u64, experts: Experts, rest: [2]u64 = .{ 0, 0 }, adapter: ?Adapter = null, pocket: ?Pocket = null, latent: ?latent.Latent = null, bolt: ?BoltLatent = null };
+pub const MoE = struct { router: u64, bias: u64, experts: Experts, exl3: ?cuda.exl3_experts.Layer = null, rest: [2]u64 = .{ 0, 0 }, adapter: ?Adapter = null, pocket: ?Pocket = null, latent: ?latent.Latent = null, bolt: ?BoltLatent = null };
 
 /// LatentMoE's parts (Bolt): latent-width projections around the routed `experts`; `shared` reads full-width rows.
 pub const BoltLatent = struct { fc1: QLinear, fc2: QLinear, shared: Experts };
@@ -50,6 +50,11 @@ pub const Named = struct { name: []u8, ptr: u64, len: usize };
 pub const Weights = struct {
     gpa: std.mem.Allocator,
     config: Config,
+    exl3_path: ?[]const u8 = null,
+    backbone_bytes: u64 = 0,
+    experts_bytes: u64 = 0,
+    mtp_bytes: u64 = 0,
+    draft_head_bytes: u64 = 0,
     embed: Embed = undefined,
     blocks: []Block = &.{},
     norm_f: u64 = 0,
@@ -91,6 +96,8 @@ pub const Loader = struct {
         const b = try cuda.DeviceBuffer.alloc(L.ops.k.d, bytes);
         L.w.buffers.appendAssumeCapacity(b);
         L.w.named.appendAssumeCapacity(.{ .name = owned_name, .ptr = b.ptr, .len = bytes });
+        const tally = if (std.mem.startsWith(u8, name, "exl3.")) &L.w.experts_bytes else if (std.mem.startsWith(u8, name, "mtp.")) &L.w.mtp_bytes else if (std.mem.startsWith(u8, name, "draft_head")) &L.w.draft_head_bytes else &L.w.backbone_bytes;
+        tally.* = try std.math.add(u64, tally.*, @intCast(bytes));
         return b.ptr;
     }
 
@@ -412,6 +419,73 @@ pub const Loader = struct {
         if (c.pocket > 0) m.pocket = try L.pocket(ck, name, pre, c);
         return m;
     }
+
+    pub fn moeExl3(L: *Loader, ck: *core.Checkpoint, name: []const u8, pre: []const u8, c: Config, pack: []const u8, layer_index: usize) !MoE {
+        var prefix: [96]u8 = undefined;
+        const pack_prefix = try std.fmt.bufPrint(&prefix, "backbone.layers.{d}", .{layer_index});
+        return moePack(L, ck, name, pre, c, pack, pack_prefix, "exl3.", layer_index);
+    }
+
+    fn moePack(L: *Loader, ck: *core.Checkpoint, name: []const u8, pre: []const u8, c: Config, pack: []const u8, pack_prefix: []const u8, alloc_prefix: []const u8, layer_index: ?usize) !MoE {
+        if (c.experts + 2 != 130) {
+            std.log.err("TF_NEMOTRON_EXL3_PACK requires 128 routed experts and two shared experts", .{});
+            return error.Exl3PackUnsupported;
+        }
+        if (layer_index) |i| {
+            const layer_moe = c.layerMoe(i);
+            if (layer_moe.experts != c.experts or layer_moe.width != c.expert_width) {
+                std.log.err("TF_NEMOTRON_EXL3_PACK requires ordinary Nemotron MoE blocks", .{});
+                return error.Exl3PackUnsupported;
+            }
+        }
+        if (c.pocket != 0) {
+            std.log.err("TF_NEMOTRON_EXL3_PACK cannot skip learned pocket tensors", .{});
+            return error.Exl3PackUnsupported;
+        }
+        var a: [128]u8 = undefined;
+        var b: [128]u8 = undefined;
+        for ([_][]const u8{ "shared_experts.up_proj.weight", "shared_experts.down_proj.weight" }) |part| {
+            const tensor_name = try join(&b, pre, part);
+            if (!ck.has(tensor_name)) continue;
+            const tensor = try ck.get(tensor_name);
+            if (tensor.dtype == .bf16) {
+                std.log.err("TF_NEMOTRON_EXL3_PACK cannot skip learned shared expert rest tensors", .{});
+                return error.Exl3PackUnsupported;
+            }
+            if (std.mem.endsWith(u8, part, "up_proj.weight") and (tensor.rank != 2 or tensor.dim(0) != 2 * c.expert_width)) {
+                std.log.err("TF_NEMOTRON_EXL3_PACK cannot skip learned pocket tensors", .{});
+                return error.Exl3PackUnsupported;
+            }
+            if (std.mem.endsWith(u8, part, "down_proj.weight")) {
+                if (tensor.rank != 2) {
+                    std.log.err("TF_NEMOTRON_EXL3_PACK cannot skip learned pocket tensors", .{});
+                    return error.Exl3PackUnsupported;
+                }
+                const columns = if (tensor.dtype == .u32) tensor.dim(1) * 8 else if (tensor.dtype == .u8) tensor.dim(1) * 2 else tensor.dim(1);
+                if (columns != 2 * c.expert_width) {
+                    std.log.err("TF_NEMOTRON_EXL3_PACK cannot skip learned pocket tensors", .{});
+                    return error.Exl3PackUnsupported;
+                }
+            }
+        }
+        const router = try ck.expect(try join(&b, pre, "gate.weight"), .bf16, &.{ c.experts, c.hidden });
+        const bias = try ck.expect(try join(&b, pre, "gate.e_score_correction_bias"), .f32, &.{c.experts});
+        for ([_][]const u8{ "switch_mlp.fc1", "switch_mlp.fc2", "shared_experts.up_proj", "shared_experts.down_proj" }) |part| try ck.skip(try join(&b, pre, part));
+        const width = (c.expert_width + 127) / 128 * 128;
+        var layer_indices: [@import("config.zig").max_layers]usize = undefined;
+        var layer_count: usize = 0;
+        for (c.kinds[0..c.layers], 0..) |kind, i| if (kind == .moe) {
+            layer_indices[layer_count] = i;
+            layer_count += 1;
+        };
+        const exl3_layer = try @import("exl3_pack.zig").load(L, L.gpa, ck.io, pack, pack_prefix, alloc_prefix, c.hidden, width, c.expert_width, layer_indices[0..layer_count]);
+        return .{
+            .router = try L.raw(try join(&a, name, ".router"), router),
+            .bias = try L.raw(try join(&a, name, ".bias"), bias),
+            .experts = .{ .format = .affine4, .up = 0, .down = 0, .experts = c.experts + 2, .width = width, .dims = c.hidden },
+            .exl3 = exl3_layer,
+        };
+    }
 };
 
 /// The first `rows` rows of a quantized matrix's words, scales and biases: views of the same bytes.
@@ -466,7 +540,7 @@ pub fn loadMtp(gpa: std.mem.Allocator, io: std.Io, L: *Loader, main: *core.Check
         .attn_norm = try L.raw("mtp.attn_norm", try ck.get("layers.0.norm.weight")),
         .attn = try L.attention(&ck, "mtp.attn", "layers.0.mixer."),
         .moe_norm = try L.raw("mtp.moe_norm", try ck.get("layers.1.norm.weight")),
-        .moe = try L.moe(&ck, "mtp.moe", "layers.1.mixer.", c),
+        .moe = if (c.exl3_pack) try loadMtpPackMoE(gpa, io, L, &ck, c) else try L.moe(&ck, "mtp.moe", "layers.1.mixer.", c),
         .final_norm = try L.raw("mtp.final_norm", try ck.get("layers.1.final_layernorm.weight")),
     };
     if (ck.unused() != 0) return error.UnusedMtpTensors;
@@ -489,6 +563,18 @@ pub fn loadMtp(gpa: std.mem.Allocator, io: std.Io, L: *Loader, main: *core.Check
     try draftIds(L, ids);
 }
 
+fn loadMtpPackMoE(gpa: std.mem.Allocator, io: std.Io, L: anytype, ck: *core.Checkpoint, c: Config) !MoE {
+    var layer_indices: [@import("config.zig").max_layers]usize = undefined;
+    var layer_count: usize = 0;
+    for (c.kinds[0..c.layers], 0..) |kind, i| if (kind == .moe) {
+        layer_indices[layer_count] = i;
+        layer_count += 1;
+    };
+    const pack = L.w.exl3_path orelse return error.BadPack;
+    if (!try @import("exl3_pack.zig").hasMtpExperts(gpa, io, pack, c.expert_width, layer_indices[0..layer_count])) return L.moe(ck, "mtp.moe", "layers.1.mixer.", c);
+    return L.moePack(ck, "mtp.moe", "layers.1.mixer.", c, pack, "mtp.layers.1", "mtp.exl3.", null);
+}
+
 /// Rows `ids` of `t` (a row its first dimension's), in `ids`' order, into `host`: the whole tensor read once.
 pub fn gatherRows(L: anytype, t: Tensor, ids: []const u32, host: []u8) !void {
     if (t.rank == 0 or t.dim(0) == 0 or t.bytes.len % t.dim(0) != 0) return error.UnexpectedTensor;
@@ -509,4 +595,41 @@ pub fn draftIds(L: *Loader, ids: []const u32) !void {
     L.w.draft_ids = try L.alloc("draft_ids", ids.len * 8);
     try L.ops.upload(L.w.draft_ids, L.host.items);
     L.w.draft_count = ids.len;
+}
+
+test "Nemotron MTP MoE from the pack and the affine fallback" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    var c: Config = undefined;
+    c.layers = 2;
+    c.kinds[0] = .moe;
+    c.kinds[1] = .moe;
+    c.expert_width = 1856;
+    var ck: core.Checkpoint = .{ .gpa = a, .io = io };
+    const Fake = struct {
+        w: struct { exl3_path: ?[]const u8 },
+        fn moe(_: @This(), _: *core.Checkpoint, _: []const u8, _: []const u8, _: Config) !MoE {
+            return .{ .router = 1, .bias = 0, .experts = undefined };
+        }
+        fn moePack(_: @This(), _: *core.Checkpoint, _: []const u8, _: []const u8, _: Config, _: []const u8, _: []const u8, _: []const u8, _: ?usize) !MoE {
+            return .{ .router = 2, .bias = 0, .experts = undefined };
+        }
+    };
+    const fake: Fake = .{ .w = .{ .exl3_path = dir } };
+    const fields = ",\"manifest\":{},\"binding\":{\"router_sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\"},\"shared\":[128,129],\"files\":[\"experts.safetensors\"]";
+    const with_mtp = try std.fmt.allocPrint(a, "{{\"format\":\"tensorfold-nemotron-exl3-experts/1\",\"codebook\":\"mul1\",\"width\":1920,\"real_width\":1856,\"experts\":130,\"layers\":[0,1],\"mtp_layers\":[1]{s}}}", .{fields});
+    defer a.free(with_mtp);
+    try tmp.dir.writeFile(io, .{ .sub_path = "exl3_experts.json", .data = with_mtp });
+    const from_pack = try loadMtpPackMoE(a, io, fake, &ck, c);
+    try std.testing.expectEqual(@as(u64, 2), from_pack.router);
+
+    const fallback_text = try std.fmt.allocPrint(a, "{{\"format\":\"tensorfold-nemotron-exl3-experts/1\",\"codebook\":\"mul1\",\"width\":1920,\"real_width\":1856,\"experts\":130,\"layers\":[0,1],\"mtp_layers\":[]{s}}}", .{fields});
+    defer a.free(fallback_text);
+    try tmp.dir.writeFile(io, .{ .sub_path = "exl3_experts.json", .data = fallback_text });
+    const fallback = try loadMtpPackMoE(a, io, fake, &ck, c);
+    try std.testing.expectEqual(@as(u64, 1), fallback.router);
 }

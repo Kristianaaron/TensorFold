@@ -1,4 +1,4 @@
-//! Synthetic code-copy allocation with the CUDA adapter's real sixteen-row and eight-stream limits.
+//! Synthetic code-copy allocation with the CUDA adapter's real sixteen-row and sixteen-stream limits.
 const std = @import("std");
 const lanes = @import("lanes");
 const win = lanes.windows;
@@ -27,7 +27,7 @@ fn replay(model: lanes.Model, policy: bool, stale: bool) !Result {
     var cfg = try lanes.Config.init(a, m, m.exact_width, m.drafts);
     defer cfg.deinit(a);
     cfg.timed = false;
-    try t.expectEqual(@as(u32, 8), cfg.batch_streams);
+    try t.expectEqual(@as(u32, 16), cfg.batch_streams);
     try t.expectEqual(@as(u32, 16), cfg.batch_rows);
     var target: lanes.fake.Fake = .{ .gpa = a };
     defer target.deinit();
@@ -103,6 +103,7 @@ pub fn check(model: lanes.Model) !void {
 test "Nemotron shared prices: sixteen greedy streams retain the costed code-copy grants" {
     var e: @import("cuda_engine.zig").Engine = undefined;
     e.c.latent = 0;
+    e.c.wide_window = false;
     var b: @import("cuda_lanes.zig").Cuda = undefined;
     b.e = &e;
     b.head = @ptrFromInt(16);
@@ -153,6 +154,7 @@ fn lifecycle(model: lanes.Model, policy: bool, seed: ?u64) ![]u32 {
 test "Nemotron shared prices: sixteen greedy and sampled streams retain their target tokens" {
     var e: @import("cuda_engine.zig").Engine = undefined;
     e.c.latent = 0;
+    e.c.wide_window = false;
     var b: @import("cuda_lanes.zig").Cuda = undefined;
     b.e = &e;
     b.head = @ptrFromInt(16);

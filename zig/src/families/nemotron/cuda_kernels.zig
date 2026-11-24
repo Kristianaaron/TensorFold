@@ -72,6 +72,7 @@ pub const Kernels = struct {
     latent: ?@import("cuda_latent.zig").Fns = null, // a latent MoE's glue (loadLatent), else never
     ck: ?cuda.ck.Ck = null, // the checkpoint's own math (loadCk): FP8 rows and NVFP4 experts, sm_120 on
     ggml: ?cuda.ggml.Kernels = null, // loaded by loadGgml for a checkpoint with ggml blocks (Bolt's IQ2_XXS and Q8_0)
+    exl3: ?cuda.exl3_experts.Experts = null,
     gb10: bool,
     discrete: bool, // the card has its own memory: checkpoint bytes reach it through page-locked slots
 
@@ -115,6 +116,7 @@ pub const Kernels = struct {
         k.latent = null;
         k.ck = null;
         k.ggml = null;
+        k.exl3 = null;
         k.triton = if (triton_dir) |dir| try cuda.aot.Set.load(gpa, io, d, ctx.device, dir) else null;
         errdefer if (k.triton) |*t| t.deinit();
         k.train = try train_ops.Kernels.load(d);
@@ -143,6 +145,7 @@ pub const Kernels = struct {
             m.pack.unload();
         }
         if (k.ggml) |*g| g.unload();
+        if (k.exl3) |*x| x.unload();
         k.affine.deinit();
         k.train.deinit();
         if (k.triton) |*t| t.deinit();
@@ -183,6 +186,10 @@ pub const Kernels = struct {
         if (k.ggml != null) return;
         _ = ctx;
         k.ggml = try cuda.ggml.Kernels.load(k.d);
+    }
+
+    pub fn loadExl3(k: *Kernels) !void {
+        if (k.exl3 == null) k.exl3 = try cuda.exl3_experts.Experts.load(k.d);
     }
 };
 
@@ -293,6 +300,10 @@ pub const Ops = struct {
 
     /// Decode rows of a projection on this stream (the affine-4 paths' bits unchanged); xs: x's 64-group sums.
     pub fn dense(o: Ops, x: u64, xs: u64, q: QLinear, out: u64, rows: usize) !void {
+        if (rows > cuda.qlinear.Affine4Kernels.max_rows) switch (q) {
+            .affine4 => |weight| return o.k.affine.verify(o.s, x, xs, weight, out, rows),
+            else => {},
+        };
         return o.linear().decode(o.s, q, .{ .x = x, .sums = xs, .part = o.part }, out, rows);
     }
 

@@ -86,6 +86,7 @@ pub const Config = struct {
     top_k: usize,
     expert_width: usize, // the widest MoE layer's routed expert width
     bolt: bool = false, // puzzle blocks and GGML tables use Bolt's own latent expert path
+    wide_window: bool = false,
     moe: [max_layers]Moe = @splat(.{}), // each MoE layer's own experts and width (block_configs); zero: the uniform ones
     shared_width: usize, // the shared expert's own neurons, learned ones (pocket) left out
     pocket: usize = 0, // tensorfold_learned_neurons: learned neurons after the shared expert's own, in the same tensors
@@ -106,6 +107,7 @@ pub const Config = struct {
     rank: usize = 0, // this process's tensor-parallel rank of `world`: set at load, never by config.json
     world: usize = 1,
     ck: bool = false, // --precision checkpoint: e4m3 rows into the FP8 layers, NVFP4 rows into the experts
+    exl3_pack: bool = false,
     widths: [max_layers][4]Width = @splat(@splat(.{})), // each layer's matrices (members(kind) order) at their widths
     embed_width: Width = .{},
     head_width: Width = .{},

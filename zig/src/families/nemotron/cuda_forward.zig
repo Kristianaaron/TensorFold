@@ -12,6 +12,11 @@ const train_ops = @import("cuda_train_ops.zig");
 const lesson_route = @import("living").lesson_route;
 const kept = @import("cuda_marks.zig");
 const latent = @import("cuda_latent.zig");
+const engine = @import("cuda_engine.zig");
+
+comptime {
+    if (glue.max_segs < engine.max_streams) @compileError("Nemotron shared kernels must hold every engine stream");
+}
 
 pub const Delta = enum { none, dense, moe };
 
@@ -133,8 +138,19 @@ pub const Forward = struct {
 
     /// Streams share matmuls, norms and experts but keep their mixer state; each row's latch alone picks its lessons.
     pub fn windowSegs(f: *const Forward, segs: []const Seg) !void {
+        if (f.hasLessons() and segs.len > lesson_route.max_segments) return error.TooManyLessonStreams;
         const routed = f.routedWindow(segs);
         try routed.windowRows(segs);
+    }
+
+    pub fn hasLessons(f: *const Forward) bool {
+        if (f.route.count != 0) return true;
+        for (f.w.blocks) |blk| switch (blk.kind) {
+            .mamba => if (blk.mamba.adapter != null) return true,
+            .attention => if (blk.attn.adapter != null) return true,
+            .moe => if (blk.moe.adapter != null) return true,
+        };
+        return if (f.w.mtp) |m| m.attn.adapter != null or m.moe.adapter != null else false;
     }
 
     /// Selects the window schedule while retaining each segment's lesson latch and state.
@@ -262,8 +278,19 @@ pub const Forward = struct {
         const o = f.ops;
         const ex = m.experts;
         const pairs = rows * c.slots();
+        if (m.exl3) |l| {
+            try f.glue.route(b.y, m.router, m.bias, b.part, b.pick, b.wts, rows, c.hidden, c.experts, c.top_k, c.slots(), c.routed_scaling, c.norm_topk);
+            try f.mark(.route);
+            try f.exl3Experts(l, rows, prompt);
+            try f.mark(.experts_up);
+            try f.sharedRest(o, m, rows, true);
+            try f.mark(.shared_wait);
+            return;
+        }
         if (m.bolt) |lt| return f.latentExperts(m, lt, rows, prompt);
-        if (!prompt) if (f.side) |sd| return f.forked(m, rows, sd);
+        if (!prompt and rows <= cuda.qlinear.Affine4Kernels.max_rows) {
+            if (f.side) |sd| return f.forked(m, rows, sd); // tf_plan_routed has fixed 16-row shared scratch.
+        }
         try f.glue.route(b.y, m.router, m.bias, b.part, b.pick, b.wts, rows, c.hidden, c.experts, c.top_k, c.slots(), c.routed_scaling, c.norm_topk);
         try f.mark(.route);
         const tile: usize = if (prompt) cuda.experts.promptTile(ex.format) else 16;
@@ -283,6 +310,25 @@ pub const Forward = struct {
             try f.mark(.experts_down);
         }
         try f.sharedRest(o, m, rows, !prompt);
+    }
+
+    fn exl3Experts(f: *const Forward, l: cuda.exl3_experts.Layer, rows: usize, prompt: bool) !void {
+        const b = f.b;
+        const slots = f.c.slots();
+        const e = f.ops.k.exl3 orelse return error.FormatNotLoaded;
+        if (rows <= state.exl3_slab_rows and prompt and cuda.exl3_experts.prompt.eligible(l)) {
+            var sc = try cuda.exl3_experts.prompt.scratch(b.exl3, l, rows, slots);
+            sc.y = b.ymoe;
+            return e.prompt.run(&e, f.ops.k.router, f.ops.s, l, b.y, f.c.hidden, b.pick, rows, sc, b.plan);
+        }
+        var r0: usize = 0;
+        while (r0 < rows) : (r0 += state.exl3_slab_rows) {
+            const n = @min(state.exl3_slab_rows, rows - r0);
+            const part = state.slab(r0, n, slots, f.c.hidden);
+            var sc = try cuda.exl3_experts.scratch(b.exl3, l, n, slots);
+            sc.y = b.ymoe + @as(u64, @intCast(part.y));
+            try e.runSlots(f.ops.s, l, b.y + @as(u64, @intCast(part.x)), f.c.hidden, .bf16, b.pick + @as(u64, @intCast(part.picks)), part.rows, sc);
+        }
     }
 
     /// LatentMoE (Bolt), into b.delta: fc2_latent(sum of the routed experts on fc1_latent(y)) + the shared expert on y.
@@ -413,7 +459,8 @@ pub const Forward = struct {
     pub fn chunkPre(f: *const Forward, w: *Walk, i: usize) !void {
         const blk = f.w.blocks[i];
         const b = f.b;
-        try f.norm(&w.x, w.delta, blk.norm, w.rows, false);
+        const moe_f32 = i > 0 and f.w.blocks[i - 1].kind == .moe and f.w.blocks[i - 1].moe.exl3 != null;
+        try f.norm(&w.x, w.delta, blk.norm, w.rows, moe_f32);
         switch (blk.kind) {
             .mamba => try f.ops.prefillDense(b.y, blk.mamba.in_proj, b.proj, w.rows),
             .attention => {
@@ -502,7 +549,8 @@ pub const Forward = struct {
 
     /// The chunk's last norm alone: w.x then holds the residual it read, b.y every row's normed hidden state.
     pub fn finalNorm(f: *const Forward, w: *Walk) !void {
-        try f.norm(&w.x, w.delta, f.w.norm_f, w.rows, false);
+        const last = f.w.blocks[f.w.blocks.len - 1];
+        try f.norm(&w.x, w.delta, f.w.norm_f, w.rows, last.kind == .moe and last.moe.exl3 != null);
     }
 
     /// The chunk's last norm, its rows' hidden states for the MTP head, and the token after its last row.
@@ -511,7 +559,8 @@ pub const Forward = struct {
         const b = f.b;
         const o = f.ops;
         const rows = w.rows;
-        try f.norm(&w.x, w.delta, f.w.norm_f, rows, false);
+        const last = f.w.blocks[f.w.blocks.len - 1];
+        try f.norm(&w.x, w.delta, f.w.norm_f, rows, last.kind == .moe and last.moe.exl3 != null);
         try o.copy(b.p_hidden, b.y, @as(usize, rows) * c.hidden * 2);
         try o.prefillDense(b.y + @as(u64, rows - 1) * c.hidden * 2, f.w.head, b.p_logits, 1);
         try o.fill32(b.p_meta, @intCast(w.pos + rows - 1), 4); // sample_last: the chunk's last row is at pos + rows - 1

@@ -12,6 +12,21 @@ pub const Scratch = struct { xg: u64, xu: u64, xd: u64, y: u64, rows: usize, slo
 pub fn eligible(l: ex.Layer) bool {
     return l.codebook == .mcg and l.uniform_k2 == 8 and l.gu_stride == 0 and l.dims > 0 and l.width > 0 and l.dims % 256 == 0 and l.width % 128 == 0 and (l.act_mode == 0 or l.act_mode == 1);
 }
+
+test "the prompt path excludes squared ReLU experts" {
+    var l: ex.Layer = undefined;
+    l.codebook = .mcg;
+    l.uniform_k2 = 8;
+    l.gu_stride = 0;
+    l.dims = 256;
+    l.width = 128;
+    l.act_mode = 0;
+    try std.testing.expect(eligible(l));
+    l.act_mode = 1;
+    try std.testing.expect(eligible(l));
+    l.act_mode = 3;
+    try std.testing.expect(!eligible(l));
+}
 fn mul(a: usize, b: usize) !usize {
     return std.math.mul(usize, a, b) catch error.Exl3Shape;
 }
