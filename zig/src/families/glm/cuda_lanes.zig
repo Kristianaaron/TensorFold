@@ -6,6 +6,7 @@ const engine = @import("cuda_engine.zig");
 const follow = @import("cuda_follow.zig");
 const fw = @import("cuda_forward.zig");
 const dflash = @import("dflash.zig");
+const copyro = @import("dflash_copyro.zig");
 const prompt_lp = @import("cuda_prompt_logprobs.zig");
 const prefix_mod = @import("cuda_prefix.zig");
 const cuda = @import("cuda");
@@ -32,12 +33,18 @@ const Lane = struct {
     first: ?u64 = null,
     fill: ?usize = null, // a prompt pass going a chunk at a time: where its next chunk starts
     marks: []const u32 = &.{}, // TF_GLM_KV_SHARE: where the prompt cache keeps this stream's pass (owned)
+    copyro: ?copyro.Store = null, // TF_GLM_COPYRO=1: per-stream suffix store for DFlash2 rerank/override
 };
 
 pub const Lanes = struct {
     x: follow.Leader,
     whole: bool = false, // prompt passes run whole (TF_GLM_PROMPT_STEPS=0): no other stream's round between chunks
     alone: bool = false, // each window in its own forward (TF_GLM_SHARED=0)
+    copyro_enabled: bool = false, // TF_GLM_COPYRO=1: DFlash2 host suffix-store rerank/override (default off)
+    copyro_global: ?copyro.TierTable = null, // shared cross-turn/cross-stream suffix store when TF_GLM_COPYRO=1
+    copyro_store_path: ?[]const u8 = null, // TF_GLM_COPYRO_STORE: atomic binary persistence path
+    use_1spark_costs: bool = false, // TF_GLM_1SPARK_COSTS=1: 1-Spark K1 EVICT verify cost table
+    runtime_costs: copy_policy.RuntimeCosts = .{},
     mtp_confidence: ?f64 = null, // --mtp-confidence: the MTP head's chains stop where their chance falls under it
     copy_confidence: bool = false, // copy mode keeps head confidence in probabilities so target copies stay priced
     shared: u64 = 0, // forwards that held several streams' windows (checks read it)
@@ -50,8 +57,19 @@ pub const Lanes = struct {
 
     pub fn deinit(self: *Lanes) void {
         if (self.bits) |*b| b.free();
+        if (self.copyro_global) |*glb| {
+            if (self.copyro_store_path) |path| {
+                copyro.saveGlobal(self.x.e.io, glb, path, self.x.e.checkpoint_digest) catch |err|
+                    std.log.warn("TF_GLM_COPYRO_STORE save {s}: {s}", .{ path, @errorName(err) });
+            }
+            glb.deinit(self.x.e.gpa);
+            self.copyro_global = null;
+        }
         var it = self.lanes.valueIterator();
-        while (it.next()) |l| self.x.e.gpa.free(l.marks);
+        while (it.next()) |l| {
+            self.x.e.gpa.free(l.marks);
+            if (l.copyro) |*st| st.deinit(self.x.e.gpa);
+        }
         self.lanes.deinit(self.x.e.gpa);
         if (self.prefix) |x| x.deinit(); // its pages back to the pool before the pool goes
         self.prefix = null;
@@ -119,8 +137,8 @@ pub const Lanes = struct {
             .mtp_step_ms = if (block) 1.6 / @as(f64, max_held) else 0, // a block's 7 drafts in one pass (about 1.6 ms)
             .draft_probabilities = block or self.mtp_confidence != null, // chances size each window (DFlash2's by the costs)
             .draft_confidence = if (block) null else self.mtp_confidence,
-            .window_costs = if (block) &copy_policy.window_costs else &.{},
-            .shared_costs = if (block) &copy_policy.shared_costs else &.{},
+            .window_costs = if (block) (if (self.use_1spark_costs) &self.runtime_costs.window else &copy_policy.window_costs) else &.{},
+            .shared_costs = if (block) (if (self.use_1spark_costs) &self.runtime_costs.shared else &copy_policy.shared_costs) else &.{},
             .hidden_rows = sharing,
             .batch_rows = if (sharing) engine.shared_rows else 0,
             .max_streams = if (sharing) engine.max_shared else 1,
@@ -130,7 +148,12 @@ pub const Lanes = struct {
     /// Root/context copies use the same verify/keep path and shared cost allocator as every target window.
     pub fn factsWithCopies(self: *Lanes, enabled: bool) lanes.Model {
         self.copy_confidence = enabled and self.x.e.mtp;
-        return copy_policy.apply(self.facts(), enabled);
+        var m = copy_policy.apply(self.facts(), enabled);
+        if (enabled and self.use_1spark_costs) {
+            m.window_costs = &self.runtime_costs.window;
+            m.shared_costs = &self.runtime_costs.shared;
+        }
+        return m;
     }
 
     fn of(ptr: *anyopaque) *Lanes {
@@ -302,6 +325,16 @@ pub const Lanes = struct {
         const l = self.lanes.getPtr(s).?;
         gpa.free(l.marks);
         l.marks = marks;
+        if (self.copyro_enabled) {
+            if (l.copyro == null) {
+                l.copyro = if (self.copyro_global) |*glb|
+                    try copyro.Store.initWithSharedGlobal(gpa, glb)
+                else
+                    try copyro.Store.init(gpa);
+            }
+            l.copyro.?.resetRequest();
+            l.copyro.?.ingestRequest(ids);
+        }
         held = false;
         if (share) {
             const k = owner.pending orelse return null;
@@ -545,9 +578,15 @@ pub const Lanes = struct {
             const anchor = if (r.rows) |rows| a: {
                 for (rows, 0..) |row, j| if (row != j) return error.TreesNotBuilt;
                 n = rows.len;
+                if (l.copyro) |*st| st.ingestBoth(r.follow[0..rows.len]);
                 break :a r.follow[rows.len - 1];
-            } else self.value(r.first orelse return error.NoFirstToken);
-            reqs[i] = .{ .slot = l.slot, .pos = 0, .n = n, .anchor = anchor, .propose = r.depth > 0, .out = &l.held, .probs = &l.chances };
+            } else a: {
+                const tok = self.value(r.first orelse return error.NoFirstToken);
+                if (l.copyro) |*st| st.ingestBoth(&.{tok});
+                break :a tok;
+            };
+            const cr_ptr: ?*const copyro.Store = if (l.copyro) |*st| st else null;
+            reqs[i] = .{ .slot = l.slot, .pos = 0, .n = n, .anchor = anchor, .propose = r.depth > 0, .out = &l.held, .probs = &l.chances, .copyro = cr_ptr };
             held[i] = l;
         }
         try self.x.block(reqs[0..requests.len]);
@@ -583,8 +622,9 @@ pub const Lanes = struct {
     /// The stream left the rounds: its sequence is freed, or its pages given back, on every rank (slot 0 stays).
     fn releaseFn(ptr: *anyopaque, s: *lanes.Stream) void {
         const self = of(ptr);
-        const kv = self.lanes.fetchRemove(s) orelse return;
+        var kv = self.lanes.fetchRemove(s) orelse return;
         self.x.e.gpa.free(kv.value.marks);
+        if (kv.value.copyro) |*st| st.deinit(self.x.e.gpa);
         self.x.release(kv.value.slot) catch |err| std.log.err("releasing slot {d}: {s}", .{ kv.value.slot, @errorName(err) });
         if (self.lanes.count() == 0) self.x.idle() catch |err| std.log.err("the other ranks' idle step: {s}", .{@errorName(err)});
     }

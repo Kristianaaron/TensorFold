@@ -22,9 +22,11 @@ fn pick(e: *Engine, logits: u64, sums: bool) !chance.Pick {
     a.add(e.pairs.ptr + e.share.rank * pair_bytes);
     try cuda.launch.launch(if (sums) e.m.glue.top1_sums else e.m.glue.top1, .{ .grid = .{ .x = 1 }, .block = .{ .x = 1024 } }, e.stream, &a);
     const mine = e.pairs.ptr + e.share.rank * pair_bytes;
-    const stamp = @import("cuda_prof.zig").span(e.profiling_prompt, e.stream, .token_gather);
-    if (e.group) |g| try g.allGather(e.stream, mine, e.pairs.ptr, pair_bytes) else try e.lib.check(e.lib.api.ncclAllGather(mine, e.pairs.ptr, pair_bytes, .u8, e.comm, e.stream.handle), "ncclAllGather");
-    stamp.end();
+    if (world > 1) {
+        const stamp = @import("cuda_prof.zig").span(e.profiling_prompt, e.stream, .token_gather);
+        if (e.group) |g| try g.allGather(e.stream, mine, e.pairs.ptr, pair_bytes) else try e.lib.check(e.lib.api.ncclAllGather(mine, e.pairs.ptr, pair_bytes, .u8, e.comm, e.stream.handle), "ncclAllGather");
+        stamp.end();
+    }
     try e.stream.synchronize();
     try e.checkGathers();
     var all: [ranks.max_world][4]u32 = undefined; // Engine.init refuses a larger world

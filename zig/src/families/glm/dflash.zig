@@ -6,6 +6,7 @@ const q4 = @import("cuda_q4.zig");
 const taps_mod = @import("cuda_taps.zig");
 const select = @import("dflash_select.zig");
 const block = @import("dflash_block.zig");
+const copyro = @import("dflash_copyro.zig");
 
 pub const BLOCK: usize = 8;
 pub const MASK: u32 = 154856;
@@ -90,7 +91,7 @@ pub const Slot = struct {
 };
 
 /// One stream's request: `n` rows of its last verify into its context first (0: none), the anchor, rank 0's `out`.
-pub const Req = struct { slot: u32, pos: i64, n: usize, anchor: u32, propose: bool = true, out: ?[]u32 = null, probs: ?[]f64 = null };
+pub const Req = struct { slot: u32, pos: i64, n: usize, anchor: u32, propose: bool = true, out: ?[]u32 = null, probs: ?[]f64 = null, copyro: ?*const copyro.Store = null };
 
 /// Context runs: `n` tap rows at `taps` (consecutive), positions pos0.., into `ring`.
 pub const Run = struct { ring: u64, taps: u64, n: usize, pos0: i64 };

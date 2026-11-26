@@ -334,8 +334,36 @@ fn finishRank(a: OpenArgs) !Loaded {
             return if (std.c.getenv(name)) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
         }
     }.get;
+    const copyro_on = if (@import("core").profile.get(.TF_GLM_COPYRO)) |v| std.mem.eql(u8, v, "1") else false;
+    const copyro_store_path: ?[]const u8 = @import("core").profile.get(.TF_GLM_COPYRO_STORE);
+    const use_1spark_costs = if (@import("core").profile.get(.TF_GLM_1SPARK_COSTS)) |v| std.mem.eql(u8, v, "1") else false;
+    const rt_costs = if (use_1spark_costs) @import("cuda_copy_policy.zig").RuntimeCosts.fromEnv() else @import("cuda_copy_policy.zig").RuntimeCosts{};
+    if (use_1spark_costs) std.log.info("profile: TF_GLM_1SPARK_COSTS=1 (1-Spark EVICT base={d:.1}ms, row={d:.1}ms)", .{ rt_costs.window[0].ms, rt_costs.window[1].ms - rt_costs.window[0].ms });
+    var copyro_global: ?@import("dflash_copyro.zig").TierTable = null;
+    if (copyro_on) {
+        if (copyro_store_path) |sp| {
+            copyro_global = @import("dflash_copyro.zig").loadGlobal(gpa, io, sp, own.e.checkpoint_digest) catch |err| blk: {
+                if (err == error.DigestMismatch) return err; // fail closed on mismatched model/tokenizer checkpoint!
+                std.log.info("profile: TF_GLM_COPYRO_STORE={s} starting fresh ({s})", .{ sp, @errorName(err) });
+                break :blk try @import("dflash_copyro.zig").TierTable.init(gpa, 1 << 16);
+            };
+        } else {
+            copyro_global = try @import("dflash_copyro.zig").TierTable.init(gpa, 1 << 16);
+        }
+        std.log.info("profile: TF_GLM_COPYRO=1 (DFlash2 host suffix-store rerank + high-agreement override, store={s})", .{copyro_store_path orelse "in-memory"});
+    }
     own.link.asleep = cuda.tp_watch.open(); // the other ranks begin asleep (follow): the first step wakes them
-    own.lanes = .{ .x = .{ .e = own.e, .link = &own.link }, .whole = off("TF_GLM_PROMPT_STEPS"), .alone = off("TF_GLM_SHARED"), .mtp_confidence = o.mtp_confidence };
+    own.lanes = .{
+        .x = .{ .e = own.e, .link = &own.link },
+        .whole = off("TF_GLM_PROMPT_STEPS"),
+        .alone = off("TF_GLM_SHARED"),
+        .copyro_enabled = copyro_on,
+        .copyro_global = copyro_global,
+        .copyro_store_path = copyro_store_path,
+        .use_1spark_costs = use_1spark_costs,
+        .runtime_costs = rt_costs,
+        .mtp_confidence = o.mtp_confidence,
+    };
     const extra: u64 = (if (o.drafter != null) dflash.ring_bytes else 0) + if (own.e.images) |v| v.streamBytes() else @as(usize, 0);
     own.layout = if (set.pages) try pages_mod.layout(gpa, own.e, extra) else null;
     return .{

@@ -34,7 +34,7 @@ pub fn exchangePieces(f: *const Forward, p: *const Pieces, j: usize, site: Site,
             },
             .nccl => |x| {
                 const r = f.ranks[0];
-                try x.lib.check(x.lib.api.ncclAllGather(room(r, lo) + r.w.share.rank * bytes, room(r, lo), n * D, .f32, x.comm, p.side.handle), "ncclAllGather");
+                if (r.w.share.world > 1) try x.lib.check(x.lib.api.ncclAllGather(room(r, lo) + r.w.share.rank * bytes, room(r, lo), n * D, .f32, x.comm, p.side.handle), "ncclAllGather");
             },
         } else switch (f.exchange) {
             .local => for (f.ranks) |to| {

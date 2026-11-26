@@ -214,6 +214,7 @@ pub const Forward = struct {
             },
             .nccl => |n| {
                 const r = f.ranks[0];
+                if (r.w.share.world == 1) return;
                 if (n.group) |g| return g.allGather(f.stream, r.b.gathered + r.w.share.rank * bytes, r.b.gathered, bytes);
                 const count = rows * c.hidden;
                 try n.lib.check(n.lib.api.ncclAllGather(r.b.gathered + r.w.share.rank * bytes, r.b.gathered, count, .f32, n.comm, f.stream.handle), "ncclAllGather");
