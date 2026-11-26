@@ -50,7 +50,7 @@ pub fn draft(L: anytype, head_ck: *core.Checkpoint) !q4.Q4 {
             wide = try formats.mxfp8.wideRows(L.d, L.gpa, head_ck, "lm_head", L.w.share.vocab.lo, L.w.share.vocab.hi);
             break :r wide.?.ptr;
         },
-        .fp8g => return error.UnreadableFormat, // weights.load reads a head as bf16 or MXFP8 only
+        .fp8g, .ecf8 => return error.UnreadableFormat, // weights.load reads a head as bf16 or MXFP8 only
     };
     try quant.q4(qk, L.stream, rows, n, k, raw[0].ptr, raw[1].ptr, raw[2].ptr);
     var tiled: [3]u64 = undefined;

@@ -137,6 +137,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "exl3_candidate", .flags = &.{ "-O3", "--fmad=false", "--ftz=false" } }, // #806's EXL3 tiles: Dense's candidate
     .{ .name = "glm_vision", .flags = &.{"-O3"} }, // ours: GLM's image tower steps around cuBLASLt (norms, rotary, softmax, merger)
     .{ .name = "glm_mm", .flags = &.{"-O3"} }, // ours: GLM's bf16 linears on tensor cores, weights tiled at load, row-stable
+    .{ .name = "glm_ecf8", .flags = &.{"-O3"} }, // ours: GLM lossless ECF8 v2.1 compressed FP8_PB_WO fused decode GEMV (TF_GLM_ECF8=1)
     .{ .name = "glm_dflash", .flags = &.{"-O3"} }, // the DFlash2 block drafter
     .{ .name = "torch_argmax", .src = "torch_ops/argmax", .flags = torch_ops },
     .{ .name = "torch_topk", .src = "torch_ops/topk", .flags = torch_ops },

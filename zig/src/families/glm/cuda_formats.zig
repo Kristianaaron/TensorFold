@@ -5,6 +5,7 @@ const core = @import("core");
 const cuda = @import("cuda");
 const fp8 = cuda.fp8;
 const projection = @import("cuda_proj.zig");
+const ecf8_mod = @import("cuda_ecf8.zig");
 pub const fp8pb = @import("cuda_fp8pb.zig");
 pub const mxfp8 = @import("cuda_mxfp8.zig");
 
@@ -228,6 +229,12 @@ pub fn cut(L: anytype, ck: *core.Checkpoint, mods: []const []const u8, parts: []
                 const c = q.cols orelse [2]usize{ 0, stored[j].k };
                 shares[j] = .{ .p = &stored[j], .lo = r[0], .hi = r[1], .klo = c[0], .khi = c[1] };
             }
+            if (ecf8_mod.enabled()) {
+                if (ecf8g(L, shares[0..parts.len], name, args)) |ew| return .{ .ecf8 = ew } else |e| switch (e) {
+                    error.BadEcf8Shape => {},
+                    else => return e,
+                }
+            }
             return .{ .fp8g = try fp8g(L, shares[0..parts.len], name, args) };
         },
         .mxfp8 => {
@@ -261,6 +268,36 @@ fn fp8g(L: anytype, shares: []const fp8pb.Share, comptime name: []const u8, args
     const c = try L.put(name ++ ".codes", args);
     try L.host.appendSlice(L.gpa, std.mem.sliceAsBytes(scales));
     return fp8.weight(c, try L.put(name ++ ".scales", args), z.n, z.k);
+}
+
+/// `shares` packed as lossless ECF8 v2.1 (256-weight coalesced warp tiles + 128x128 FP32 scales).
+fn ecf8g(L: anytype, shares: []const fp8pb.Share, comptime name: []const u8, args: anytype) !ecf8_mod.Weight {
+    const z = fp8pb.sizes(shares) catch return error.BadEcf8Shape;
+    if (!ecf8_mod.eligible(z.n, z.k)) return error.BadEcf8Shape;
+    const packed_w = try ecf8_mod.packShares(L.gpa, shares, z.n, z.k);
+    defer packed_w.enc.deinit(L.gpa);
+    defer L.gpa.free(packed_w.scales);
+    try L.host.appendSlice(L.gpa, packed_w.enc.headers);
+    const headers = try L.put(name ++ ".ecf8.headers", args);
+    try L.host.appendSlice(L.gpa, std.mem.sliceAsBytes(packed_w.enc.sm_u32));
+    const sm_u32 = try L.put(name ++ ".ecf8.sm", args);
+    try L.host.appendSlice(L.gpa, std.mem.sliceAsBytes(packed_w.enc.offsets));
+    const offsets = try L.put(name ++ ".ecf8.offsets", args);
+    try L.host.appendSlice(L.gpa, packed_w.enc.payload);
+    const payload = try L.put(name ++ ".ecf8.payload", args);
+    try L.host.appendSlice(L.gpa, std.mem.sliceAsBytes(packed_w.scales));
+    const scales = try L.put(name ++ ".ecf8.scales", args);
+    return .{
+        .headers = headers,
+        .sm_u32 = sm_u32,
+        .offsets = offsets,
+        .payload = payload,
+        .scales = scales,
+        .n = z.n,
+        .k = z.k,
+        .raw_bytes = z.n * z.k,
+        .comp_bytes = packed_w.enc.totalBytes(),
+    };
 }
 
 /// `shares` packed for the lane as one weight (mxfp8.pack), uploaded as `name`'s codes and scale tiles.

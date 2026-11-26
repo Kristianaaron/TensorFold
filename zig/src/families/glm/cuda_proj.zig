@@ -4,14 +4,16 @@ const std = @import("std");
 const cuda = @import("cuda");
 const glue = @import("cuda_glue.zig");
 const b16 = @import("cuda_b16.zig");
+const ecf8_mod = @import("cuda_ecf8.zig");
 
-/// A rank's projection: bf16 rows for the glue, or FP8_PB_WO's block FP8 or MXFP8, packed for the lane as stored.
-pub const Proj = union(enum) { bf16: u64, fp8g: cuda.qmmf.Weight, mxfp8: cuda.qmmf.Weight };
+/// A rank's projection: bf16 rows for the glue, FP8_PB_WO's block FP8 or MXFP8, or lossless ECF8 v2.1.
+pub const Proj = union(enum) { bf16: u64, fp8g: cuda.qmmf.Weight, mxfp8: cuda.qmmf.Weight, ecf8: ecf8_mod.Weight };
 
 /// x [m][k] (rows `x_stride` apart) by `w` into out [m][n]: bf16, or fp32 with `wide`; `part` the bf16 path's slices.
 pub fn matmul(set: glue.Set, stream: cuda.Stream, w: Proj, x: u64, x_stride: usize, out: u64, part: u64, m: usize, n: usize, k: usize, wide: bool) !void {
     switch (w) {
         .bf16 => |p| return b16.matmul(set, stream, x, x_stride, p, out, part, m, n, k, wide),
+        .ecf8 => |ew| return ecf8_mod.matmul(set.ecf8 orelse return error.FormatNotLoaded, stream, ew, x, x_stride, out, m, n, k, wide),
         .fp8g, .mxfp8 => |q| {
             if (q.n != n or q.k != k) return error.ShapeMismatch;
             const lane = set.linear.lane orelse return error.FormatNotLoaded;
