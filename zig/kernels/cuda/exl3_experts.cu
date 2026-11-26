@@ -29,6 +29,19 @@ extern "C" __global__ void tf_exl3_grouped_2(tf_exl3::GroupedArgs a) {  // mul1,
     tf_exl3::grouped_body<2, 8, 4, GROUPED_LOAD>(a, blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
+// Higher-occupancy 4-tile (64-col) compact-epilogue variants: bit-identical to NT=8, half SMEM (16 KiB) & ~half regs.
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_nt4_0(tf_exl3::GroupedArgs a) {
+    tf_exl3::grouped_body<0, 4, 4, GROUPED_LOAD, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_nt4_1(tf_exl3::GroupedArgs a) {
+    tf_exl3::grouped_body<1, 4, 4, GROUPED_LOAD, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_grouped_nt4_2(tf_exl3::GroupedArgs a) {
+    tf_exl3::grouped_body<2, 4, 4, GROUPED_LOAD, true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+}
+
 namespace tf_exl3 {
 
 // Grouping in one block: distinct experts (< E) in id order, members row * 32 + slot in row order, -1 after the last.

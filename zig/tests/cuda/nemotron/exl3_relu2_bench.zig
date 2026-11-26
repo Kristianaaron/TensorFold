@@ -37,7 +37,7 @@ pub fn run(gpu: check.Gpu, model: []const u8, layer_text: []const u8) !void {
     defer events[1].deinit();
     var rng = std.Random.DefaultPrng.init(19);
     const random = rng.random();
-    const linear = e.k.exl3 orelse return error.FormatNotLoaded;
+    var linear = e.k.exl3 orelse return error.FormatNotLoaded;
     for (row_cases) |rows| for (expert_cases) |touched| {
         if (touched > rows * 6 or touched > layer.experts) continue;
         const picks_host = try gpu.gpa.alloc(i32, rows * 6);
@@ -66,7 +66,32 @@ pub fn run(gpu: check.Gpu, model: []const u8, layer_text: []const u8) !void {
         defer copy_in.free();
         var copy_out = try cuda.DeviceBuffer.alloc(e.ctx.d, @intCast(byte_count));
         defer copy_out.free();
+        const y_bytes = rows * 6 * layer.dims * @sizeOf(f32);
+        const ref_y = try gpu.gpa.alloc(u8, y_bytes);
+        defer gpu.gpa.free(ref_y);
+        const got_y = try gpu.gpa.alloc(u8, y_bytes);
+        defer gpu.gpa.free(got_y);
+
+        // Byte-exact parity: release NT=8 vs NT=4 compact-epilogue, with sentinel 0x7f prefill on e.stream.
+        linear.nt4 = false;
+        try e.ctx.d.check(e.ctx.d.api.cuMemsetD8Async(scratch.y, 0x7f, y_bytes, e.stream.handle), "cuMemsetD8Async");
+        try linear.runSlots(e.stream, layer, input.ptr, layer.dims, .bf16, picks.ptr, rows, scratch);
+        try e.ops().download(ref_y, scratch.y);
         try e.stream.synchronize();
+
+        linear.nt4 = true;
+        try e.ctx.d.check(e.ctx.d.api.cuMemsetD8Async(scratch.y, 0x7f, y_bytes, e.stream.handle), "cuMemsetD8Async");
+        try linear.runSlots(e.stream, layer, input.ptr, layer.dims, .bf16, picks.ptr, rows, scratch);
+        try e.ops().download(got_y, scratch.y);
+        try e.stream.synchronize();
+        if (!std.mem.eql(u8, ref_y, got_y)) {
+            const diff_at = std.mem.indexOfDiff(u8, ref_y, got_y).?;
+            std.debug.print("FAIL exl3-nt4 parity R={d} K={d} first_diff_byte={d}\n", .{ rows, touched, diff_at });
+            return error.TestFailed;
+        }
+
+        // Time release NT=8
+        linear.nt4 = false;
         for (0..warmups) |_| try linear.runSlots(e.stream, layer, input.ptr, layer.dims, .bf16, picks.ptr, rows, scratch);
         var times: [reps]f64 = undefined;
         for (&times) |*elapsed| {
@@ -77,6 +102,20 @@ pub fn run(gpu: check.Gpu, model: []const u8, layer_text: []const u8) !void {
             elapsed.* = try cuda.Event.elapsedMs(events[0], events[1]);
         }
         const ms = median(&times);
+
+        // Time NT=4 compact-epilogue
+        linear.nt4 = true;
+        for (0..warmups) |_| try linear.runSlots(e.stream, layer, input.ptr, layer.dims, .bf16, picks.ptr, rows, scratch);
+        for (&times) |*elapsed| {
+            try events[0].record(e.stream);
+            try linear.runSlots(e.stream, layer, input.ptr, layer.dims, .bf16, picks.ptr, rows, scratch);
+            try events[1].record(e.stream);
+            try events[1].synchronize();
+            elapsed.* = try cuda.Event.elapsedMs(events[0], events[1]);
+        }
+        const nt4_ms = median(&times);
+        linear.nt4 = false;
+
         for (0..warmups) |_| try e.ops().copy(copy_out.ptr, copy_in.ptr, @intCast(byte_count));
         for (&times) |*elapsed| {
             try events[0].record(e.stream);
@@ -87,7 +126,6 @@ pub fn run(gpu: check.Gpu, model: []const u8, layer_text: []const u8) !void {
         }
         const copy_ms = median(&times);
         const gb = @as(f64, @floatFromInt(byte_count)) / 1_000_000;
-        std.debug.print("EXL3 R={d} K={d}: experts {d} bytes, {d:.4} ms, {d:.1} GB/s, {d:.2} us/expert\n", .{ rows, touched, byte_count, ms, gb / ms, ms * 1000 / @as(f64, @floatFromInt(touched)) });
-        std.debug.print("  D2D reference {d} bytes: {d:.4} ms, {d:.1} GB/s\n", .{ byte_count, copy_ms, gb / copy_ms });
+        std.debug.print("EXL3 R={d} K={d}: bytes={d} | NT8 {d:.4} ms ({d:.1} GB/s) | NT4 {d:.4} ms ({d:.1} GB/s, {d:.2}x) | D2D {d:.4} ms ({d:.1} GB/s) | PARITY PASS\n", .{ rows, touched, byte_count, ms, gb / ms, nt4_ms, gb / nt4_ms, ms / nt4_ms, copy_ms, gb / copy_ms });
     };
 }

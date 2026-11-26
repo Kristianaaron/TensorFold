@@ -8,7 +8,7 @@ const check = @import("check.zig");
 const R = nemotron.state.prefill_rows;
 
 /// What a pass leaves: caches and states, the head's caches, the last logits and row's hidden state, the token.
-const Digest = struct { state: [32]u8, head: [32]u8, logits: [32]u8, hidden: [32]u8, token: u32 };
+pub const Digest = struct { state: [32]u8, head: [32]u8, logits: [32]u8, hidden: [32]u8, token: u32 };
 
 const Kept = struct {
     target: *nemotron.reuse.Target,
@@ -148,7 +148,7 @@ fn resumed(gpa: std.mem.Allocator, e: *nemotron.Engine, h: *nemotron.Head, targe
     try check.expect(std.meta.eql(got, plain), "prompt-cuts: the pass resumed at {d} differs from the uncut pass", .{at});
 }
 
-fn digest(gpa: std.mem.Allocator, e: *nemotron.Engine, h: *nemotron.Head, token: u32, last: usize) !Digest {
+pub fn digest(gpa: std.mem.Allocator, e: *nemotron.Engine, h: *nemotron.Head, token: u32, last: usize) !Digest {
     const Sha = std.crypto.hash.sha2.Sha256;
     var st = Sha.init(.{});
     const layers = e.c.count(.attention);

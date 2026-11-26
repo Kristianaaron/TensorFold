@@ -215,6 +215,26 @@ pub fn run(gpu: check.Gpu, model: []const u8, ids_path: []const u8) !void {
         const delta = e.stats.since(stats_before);
         if (after8.shared_hits < 7) return error.NoSharedGraphReplay; // expected totals: N<16 hits 8 captures 3; N=16 hits 9 captures 11
         check.pass("shared-graphs N={d} rounds={d} hits={d} captures={d}", .{ n, round, delta.shared_hits, delta.shared_captures });
+
+        // Verify batched H2D/D2H staging (TF_NEMOTRON_SHARED_STAGE) is byte-identical against unbatched rounds.
+        e.invalidateSharedGraphs();
+        const prev_stage = e.shared_stage_enabled;
+        defer e.shared_stage_enabled = prev_stage;
+        for (0..n) |index| active[index] = index;
+        for (0..6) |s_round| {
+            e.shared_graphs_enabled = false;
+            e.shared_stage_enabled = false;
+            var want_stage = try runRound(e, pages_eager, eager[0..lane_count], active[0..n], &tokens);
+            defer want_stage.deinit(e.gpa);
+            e.shared_graphs_enabled = true;
+            e.shared_stage_enabled = true;
+            var got_stage = try runRound(e, pages_graph, graph[0..lane_count], active[0..n], &tokens);
+            defer got_stage.deinit(e.gpa);
+            try compareSnapshots(&got_stage, &want_stage, active[0..n], round + s_round, e.c.vocab);
+            for (active[0..n], 0..) |index, part| tokens[index] = want_stage.ids[part];
+        }
+        check.pass("shared-stage N={d} rounds=6", .{n});
+
         e.invalidateSharedGraphs();
         e.bind(&e.own);
         for (eager[0..lane_count]) |seq| _ = pages_eager.close(seq);

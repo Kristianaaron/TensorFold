@@ -8,7 +8,7 @@ const Config = @import("config.zig").Config;
 const kern = @import("cuda_kernels.zig");
 const weights = @import("cuda_weights.zig");
 const state = @import("cuda_state.zig");
-const Forward = @import("cuda_forward.zig").Forward;
+pub const Forward = @import("cuda_forward.zig").Forward;
 const Seg = @import("cuda_forward.zig").Seg;
 pub const Mask = @import("cuda_forward.zig").Mask;
 const Dump = @import("cuda_dump.zig").Dump;
@@ -182,6 +182,15 @@ pub const pin_sampled = pin_ids + state.max_rows;
 const window_words = pin_sampled + state.max_rows; // a window's words, as a shared window's stream lays its own out
 pub const pin_prompt = window_words;
 const pin_shared = pin_prompt + @max(segs.MAX * state.prefill_rows, state.pass_rows);
+const pin_stage_hdr = (pin_shared + max_streams * window_words + 1) & ~@as(usize, 1);
+// staged header words (u32): meta_ptrs[16] (u64), id_ptrs[16] (u64), sampled_ptrs[16] (u64), id_lens[16] (u32), row_counts[16] (u32)
+const stage_meta_off = 0;
+const stage_id_off = max_streams * 2;
+const stage_sampled_off = max_streams * 4;
+const stage_lens_off = max_streams * 6;
+const stage_rows_off = max_streams * 7;
+const stage_hdr_words = max_streams * 8;
+const stage_total_words = (pin_stage_hdr - pin_shared) + stage_hdr_words;
 /// Graph ids of masked verify windows (launchGraph's ids: windows from 1, head levels from 1000).
 const masked_ids = 4000;
 
@@ -210,6 +219,8 @@ pub const Engine = struct {
     windows: [2][state.max_rows + 1]?cuda.graph.Exec = @splat(@splat(null)), // [greedy, sampled]: argmax or sample.cu
     stats: seq_graphs.Stats = .{},
     shared_graphs_enabled: bool = false,
+    shared_stage_enabled: bool = false,
+    shared_stage: cuda.DeviceBuffer = undefined,
     shared_gen: u64 = 0,
     shared_epoch: u32 = 0,
     shared_cache: seq_graphs.SharedCache = .{},
@@ -267,6 +278,9 @@ pub const Engine = struct {
         e.* = .{ .gpa = gpa, .io = io, .ctx = ctx, .stream = undefined, .k = undefined, .w = undefined, .b = undefined, .c = undefined, .max_len = 0, .pinned = undefined, .history = undefined };
         const shared_graphs = @import("core").profile.get(.TF_NEMOTRON_SHARED_GRAPHS);
         e.shared_graphs_enabled = shared_graphs != null and std.mem.eql(u8, shared_graphs.?, "1");
+        const shared_stage = @import("core").profile.get(.TF_NEMOTRON_SHARED_STAGE);
+        e.shared_stage_enabled = shared_stage != null and std.mem.eql(u8, shared_stage.?, "1");
+        if (e.shared_stage_enabled) std.log.info("profile: TF_NEMOTRON_SHARED_STAGE=1 (batched shared-window H2D/D2H)", .{});
         e.trace = platform.c.getenv("TF_SLIDE_TRACE") != null;
         e.c = try Config.read(gpa, io, model_dir);
         const env_pack = @import("core").profile.get(.TF_NEMOTRON_EXL3_PACK);
@@ -315,7 +329,14 @@ pub const Engine = struct {
         };
         e.k = try kern.Kernels.load(gpa, io, ctx, triton_dir);
         errdefer if (!keep_owner) e.k.deinit();
-        if (exl3_pack != null) try e.k.loadExl3();
+        if (exl3_pack != null) {
+            try e.k.loadExl3();
+            const exl3_nt4 = @import("core").profile.get(.TF_NEMOTRON_EXL3_NT4);
+            if (exl3_nt4 != null and std.mem.eql(u8, exl3_nt4.?, "1")) {
+                e.k.exl3.?.nt4 = true;
+                std.log.info("profile: TF_NEMOTRON_EXL3_NT4=1 (tf_exl3_grouped_nt4 compact-epilogue kernel)", .{});
+            }
+        }
         e.k.affine.wide_verify = wideVerify(e.c, major, minor);
         if (e.c.format == .modelopt) {
             if (opts.slide) return error.SlideNeedsMlx; // the learner reads MLX 4-bit projections
@@ -383,8 +404,10 @@ pub const Engine = struct {
         errdefer if (!keep_owner) if (e.seg) |*s| s.deinit();
         e.own = state.Seq.view(&e.b);
         e.bound = &e.own;
-        e.pinned = try cuda.HostBuffer.alloc(ctx.d, (pin_shared + max_streams * window_words) * 4);
+        e.pinned = try cuda.HostBuffer.alloc(ctx.d, (pin_stage_hdr + stage_hdr_words) * 4);
         errdefer if (!keep_owner) e.pinned.free();
+        e.shared_stage = try cuda.DeviceBuffer.alloc(ctx.d, stage_total_words * 4);
+        errdefer if (!keep_owner) e.shared_stage.free();
         e.history = try cuda.HostBuffer.allocMapped(ctx.d, (@as(usize, e.max_len) + state.max_rows) * 4);
         errdefer if (!keep_owner) e.history.free();
         e.history_dev = try e.history.device();
@@ -495,6 +518,7 @@ pub const Engine = struct {
         e.copied.deinit();
         e.sampled_ready.deinit();
         e.history.free();
+        e.shared_stage.free();
         e.pinned.free();
         e.b.deinit();
         e.w.deinit();
@@ -708,21 +732,50 @@ pub const Engine = struct {
         }
         if (total > state.windowRows(e.c)) return error.WindowTooWide;
         try e.copied.synchronize();
-        const host = e.pinned.slice(u32)[pin_shared..][0 .. max_streams * window_words];
+        const pinned_all = e.pinned.slice(u32);
+        const host = pinned_all[pin_shared..][0 .. max_streams * window_words];
         var views: [max_streams]state.Buffers = undefined;
         var parts_f: [max_streams]Seg = undefined;
         var row0: usize = 0;
+        const hdr_words = pinned_all[pin_stage_hdr..][0..stage_hdr_words];
+        const hdr_id_lens = hdr_words[stage_lens_off..][0..max_streams];
+        const hdr_row_counts = hdr_words[stage_rows_off..][0..max_streams];
         for (parts, 0..) |p, k| {
             e.bind(p.seq);
             if (e.pos + p.rows > e.cap()) return error.ContextFull;
             const slot = host[k * window_words ..][0..window_words];
             slot[pin_meta..][0..4].* = e.metaRow();
             @memcpy(slot[pin_ids..][0..p.ids.len], p.ids);
-            try e.ops().upload(e.b.ids, std.mem.sliceAsBytes(slot[pin_ids..][0..p.ids.len]));
-            try e.ops().upload(e.b.meta, std.mem.sliceAsBytes(slot[pin_meta..][0..4]));
+            if (e.shared_stage_enabled) {
+                hdr_words[stage_meta_off + 2 * k] = @truncate(e.b.meta);
+                hdr_words[stage_meta_off + 2 * k + 1] = @truncate(e.b.meta >> 32);
+                hdr_words[stage_id_off + 2 * k] = @truncate(e.b.ids);
+                hdr_words[stage_id_off + 2 * k + 1] = @truncate(e.b.ids >> 32);
+                hdr_words[stage_sampled_off + 2 * k] = @truncate(e.b.sampled);
+                hdr_words[stage_sampled_off + 2 * k + 1] = @truncate(e.b.sampled >> 32);
+                hdr_id_lens[k] = @intCast(p.ids.len);
+                hdr_row_counts[k] = @intCast(p.rows);
+            } else {
+                try e.ops().upload(e.b.ids, std.mem.sliceAsBytes(slot[pin_ids..][0..p.ids.len]));
+                try e.ops().upload(e.b.meta, std.mem.sliceAsBytes(slot[pin_meta..][0..4]));
+            }
             views[k] = e.b; // the bound sequence's own fields beside the shared scratch
             parts_f[k] = .{ .b = &views[k], .row0 = row0, .rows = p.rows, .sampled = e.sampling != null, .mask = p.mask, .slot = p.seq.slot, .untaught = p.seq.untaught };
             row0 += p.rows;
+        }
+        const stage_hdr_dev = e.shared_stage.ptr + @as(u64, @intCast((pin_stage_hdr - pin_shared) * 4));
+        if (e.shared_stage_enabled) {
+            try e.ops().upload(e.shared_stage.ptr, std.mem.sliceAsBytes(pinned_all[pin_shared..][0..stage_total_words]));
+            try e.ops().sharedScatter(
+                e.shared_stage.ptr,
+                stage_hdr_dev + @as(u64, stage_meta_off * 4),
+                stage_hdr_dev + @as(u64, stage_id_off * 4),
+                stage_hdr_dev + @as(u64, stage_lens_off * 4),
+                parts.len,
+                window_words,
+                pin_meta,
+                pin_ids,
+            );
         }
         try e.copied.record(e.stream);
         if (e.shared_graphs_enabled) {
@@ -760,7 +813,19 @@ pub const Engine = struct {
         } else {
             try e.forward(null).windowSegs(parts_f[0..parts.len]);
         }
-        for (parts, 0..) |p, k| try e.ops().download(std.mem.sliceAsBytes(host[k * window_words + pin_sampled ..][0..p.rows]), views[k].sampled);
+        if (e.shared_stage_enabled) {
+            try e.ops().sharedGather(
+                e.shared_stage.ptr,
+                stage_hdr_dev + @as(u64, stage_sampled_off * 4),
+                stage_hdr_dev + @as(u64, stage_rows_off * 4),
+                parts.len,
+                window_words,
+                pin_sampled,
+            );
+            try e.ops().download(std.mem.sliceAsBytes(host[0 .. parts.len * window_words]), e.shared_stage.ptr);
+        } else {
+            for (parts, 0..) |p, k| try e.ops().download(std.mem.sliceAsBytes(host[k * window_words + pin_sampled ..][0..p.rows]), views[k].sampled);
+        }
         try e.sampled_ready.record(e.stream);
         for (parts) |p| {
             e.bind(p.seq);

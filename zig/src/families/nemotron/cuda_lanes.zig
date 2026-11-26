@@ -11,6 +11,7 @@ const reuse = @import("cuda_reuse.zig");
 const mtp = @import("cuda_mtp.zig");
 const Head = mtp.Head;
 const state = @import("cuda_state.zig");
+const prompt_pass = @import("cuda_prompt.zig");
 const prompt_rows = @import("cuda_prompt_rows.zig");
 const config = @import("config.zig");
 const seq_graphs = @import("cuda_seq_graphs.zig");
@@ -28,7 +29,7 @@ const row_slots = engine.max_streams * state.max_rows + 1;
 const ring = 1024;
 
 /// A stream's sequence (`own`: the engine's, the graphs' buffers; `paged`: the pool's) and its first logprob row.
-const Lane = struct { seq: *state.Seq, own: bool = false, paged: bool = false, pending_rows: ?usize = null, first: ?LogRow = null, stats: seq_graphs.Stats = .{}, keep: usize = 0, taps: Taps = .{} };
+const Lane = struct { seq: *state.Seq, own: bool = false, paged: bool = false, pending_rows: ?usize = null, first: ?LogRow = null, first_handle: ?u64 = null, fill: ?prompt_pass.Cursor = null, stats: seq_graphs.Stats = .{}, keep: usize = 0, taps: Taps = .{} };
 
 /// A recorded stream's rows: its prompt's on the host until its first verify, then where its last verify started.
 const Taps = struct { prompt: std.ArrayList(u8) = .empty, from: usize = 0, verified: ?u64 = null };
@@ -64,6 +65,7 @@ pub const Cuda = struct {
     bits_dev: u64 = 0,
     tapped: ?cuda.HostBuffer = null, // a recorder's rows on their way to the host (state.pass_rows of them)
     copy_drafts: bool = false, // the global draft switch also controls lane-core copy proposals
+    prefill_step_enabled: bool = false, // TF_NEMOTRON_PREFILL_STEP=1: chunked prefill between decode rounds
     pub fn init(gpa: std.mem.Allocator, e: *Engine, head: ?*Head) !Cuda {
         var pinned = try cuda.HostBuffer.alloc(e.ctx.d, engine.max_streams * state.max_rows * 4);
         errdefer pinned.free();
@@ -71,7 +73,10 @@ pub const Cuda = struct {
         errdefer rows_out.free();
         var prompt_out = try cuda.HostBuffer.allocMapped(e.ctx.d, prompt_rows.batch_rows * (row_words + 1) * 4);
         errdefer prompt_out.free();
-        return .{ .gpa = gpa, .e = e, .head = head, .pinned = pinned, .rows_out = rows_out, .rows_dev = try rows_out.device(), .prompt_out = prompt_out, .prompt_dev = try prompt_out.device() };
+        const step_raw = core.profile.get(.TF_NEMOTRON_PREFILL_STEP);
+        const step_on = step_raw != null and std.mem.eql(u8, step_raw.?, "1");
+        if (step_on) std.log.info("profile: TF_NEMOTRON_PREFILL_STEP=1 (chunked Nemotron CUDA prefill)", .{});
+        return .{ .gpa = gpa, .e = e, .head = head, .pinned = pinned, .rows_out = rows_out, .rows_dev = try rows_out.device(), .prompt_out = prompt_out, .prompt_dev = try prompt_out.device(), .prefill_step_enabled = step_on };
     }
     pub fn deinit(self: *Cuda) void {
         var it = self.lanes.valueIterator();
@@ -86,24 +91,48 @@ pub const Cuda = struct {
         if (self.tapped) |*b| b.free();
         self.prompt_out.free();
     }
+    const vtable_plain: be.Backend.VTable = .{
+        .prefill = prefillFn,
+        .first = firstFn,
+        .queue = queueFn,
+        .read = readFn,
+        .verify = verifyFn,
+        .keep = keepFn,
+        .draft = draftFn,
+        .release = releaseFn,
+        .first_row = firstRowFn,
+        .first_masked = firstMaskedFn,
+        .held = heldFn,
+        .probabilities = probabilitiesFn,
+        .prepare_features = prepareFeaturesFn,
+        .features = featuresFn,
+        .prompt_rows = true,
+        .reports_fill = false,
+    };
+
+    const vtable_stepped: be.Backend.VTable = .{
+        .prefill = prefillFn,
+        .prefill_step = prefillStepFn,
+        .cancel_prefill = cancelPrefillFn,
+        .first = firstFn,
+        .queue = queueFn,
+        .read = readFn,
+        .verify = verifyFn,
+        .keep = keepFn,
+        .draft = draftFn,
+        .release = releaseFn,
+        .first_row = firstRowFn,
+        .first_masked = firstMaskedFn,
+        .held = heldFn,
+        .probabilities = probabilitiesFn,
+        .prepare_features = prepareFeaturesFn,
+        .features = featuresFn,
+        .prompt_rows = true,
+        .reports_fill = true,
+    };
+
     pub fn backend(self: *Cuda) be.Backend {
-        return .{ .ptr = self, .vtable = &.{
-            .prefill = prefillFn,
-            .first = firstFn,
-            .queue = queueFn,
-            .read = readFn,
-            .verify = verifyFn,
-            .keep = keepFn,
-            .draft = draftFn,
-            .release = releaseFn,
-            .first_row = firstRowFn,
-            .first_masked = firstMaskedFn,
-            .held = heldFn,
-            .probabilities = probabilitiesFn,
-            .prepare_features = prepareFeaturesFn,
-            .features = featuresFn,
-            .prompt_rows = true,
-        } };
+        return .{ .ptr = self, .vtable = if (self.prefill_step_enabled) &vtable_stepped else &vtable_plain };
     }
 
     /// Structured output's bits for rows from `slot` (a forward's rows; a first token's: the last slot), device-read.
@@ -324,13 +353,127 @@ pub const Cuda = struct {
         // the head's first draft reads the prompt's last row (its hidden row waits where a window's would)
         const last = ids.len - 1 - e.last_chunk;
         try e.ops().copy(e.b.hidden, e.b.p_hidden + last * @as(u64, e.c.hidden) * 2, e.c.hidden * 2);
-        _ = self.take(first);
+        gop.value_ptr.first_handle = self.take(first);
         if (s.logprobs) |k| {
             const at = (row_slots - 1) * row_words;
             try e.ops().logprobRows(e.b.p_logits, e.c.vocab, e.b.p_sampled, k, false, self.rows_dev + at * 4, 1);
             try e.stream.synchronize();
             gop.value_ptr.first = LogRow.fromWords(self.rows_out.slice(u32)[at..][0..row_words], first, k);
         }
+    }
+
+    /// True when a stream must fall back to whole-prompt prefill (infer-kj-e16-prefill-step §9).
+    fn stepIneligible(self: *const Cuda, s: *const lanes.Stream) bool {
+        return s.images.len > 0 or s.prompt_logprobs != null or self.tapped != null or self.e.lessons() != null or s.decide != null or self.e.segments > 1;
+    }
+
+    /// One chunk of a Nemotron CUDA prompt pass between decode rounds (TF_NEMOTRON_PREFILL_STEP=1).
+    fn prefillStepFn(ptr: *anyopaque, s: *lanes.Stream, max_rows: u32) anyerror!bool {
+        _ = max_rows; // v1 cuts at the engine's own pass_rows boundary (chunk_invariant = false)
+        const self = of(ptr);
+        const e = self.e;
+        const cancel_ctx: engine.Cancel = .{ .ptr = s, .check = cancelled, .yields = s.yield_check != null };
+
+        if (cancelled(s)) {
+            if (self.lanes.getPtr(s)) |existing| {
+                if (existing.fill) |cur| {
+                    e.bind(existing.seq);
+                    if (e.pos == cur.next and e.prev_keep == 0 and (self.head == null or self.head.?.pos == cur.next) and e.pos > cur.from) {
+                        s.keepInterruptedPrefill(@intCast(e.pos));
+                    }
+                    existing.fill = null;
+                }
+            }
+            return error.Cancelled;
+        }
+
+        const existing_lane = self.lanes.getPtr(s);
+        var lane: *Lane = undefined;
+        const ids = s.prompt();
+        if (existing_lane == null or existing_lane.?.fill == null) {
+            if (self.stepIneligible(s)) {
+                try prefillFn(ptr, s);
+                s.fill_at.store(@intCast(ids.len), .monotonic);
+                return true;
+            }
+            if (ids.len == 0 or ids.len + s.max_new + state.max_rows > e.max_len) return error.PromptTooLong;
+            e.invalidateSharedGraphs();
+            const gop = try self.lanes.getOrPut(self.gpa, s);
+            if (gop.found_existing) self.drop(gop.value_ptr.*);
+            const own = self.own_free and e.serial != null and !s.untaught and !self.paged_only;
+            const seq = if (own) &e.own else if (self.pages) |p| p.open(ids.len, s.max_new, s.untaught) else e.newSeq();
+            gop.value_ptr.* = .{
+                .own = own,
+                .paged = !own and self.pages != null,
+                .stats = e.stats,
+                .seq = seq catch |err| {
+                    self.lanes.removeByPtr(gop.key_ptr);
+                    return err;
+                },
+            };
+            if (own) self.own_free = false;
+            lane = gop.value_ptr;
+            lane.seq.untaught = s.untaught;
+            e.bind(lane.seq);
+            e.decide = lesson_route.none;
+            try e.setSampling(s.sampling);
+            s.cached = 0;
+            const from = self.restoreKept(s, ids.len);
+            if (from >= ids.len) return error.BadReuse;
+            if (from == 0) {
+                try e.reset();
+                if (self.head) |h| try h.reset();
+            } else if (e.pos != from) {
+                return error.BadReuse;
+            }
+            s.fill_at.store(@intCast(from), .monotonic);
+            lane.fill = prompt_pass.Cursor.init(e, ids, from, null, cancel_ctx);
+        } else {
+            lane = existing_lane.?;
+            const cur = &lane.fill.?;
+            e.bind(lane.seq);
+            if (e.bound != lane.seq or e.pos != cur.next or e.prev_keep != 0) return error.PrefillStateMismatch;
+            if (self.head) |h| if (h.pos != cur.next) return error.PrefillStateMismatch;
+            cur.forward = e.forward(null);
+        }
+
+        const keep: ?engine.Keep = if (s.reuse.marks.len == 0) null else .{ .at = s.reuse.marks, .ctx = s, .call = keptAt };
+        const cur = &lane.fill.?;
+        const done = cur.step(e, self.head, cancel_ctx, keep) catch |err| {
+            if (err == error.Cancelled) {
+                s.keepInterruptedPrefill(@intCast(e.pos));
+                lane.fill = null;
+            }
+            return err;
+        };
+        s.fill_at.store(@intCast(e.pos), .monotonic);
+        if (!done) return false;
+
+        const first = try cur.finish(e);
+        const last = ids.len - 1 - e.last_chunk;
+        try e.ops().copy(e.b.hidden, e.b.p_hidden + last * @as(u64, e.c.hidden) * 2, e.c.hidden * 2);
+        lane.first_handle = self.take(first);
+        if (s.logprobs) |k| {
+            const at = (row_slots - 1) * row_words;
+            try e.ops().logprobRows(e.b.p_logits, e.c.vocab, e.b.p_sampled, k, false, self.rows_dev + at * 4, 1);
+            try e.stream.synchronize();
+            lane.first = LogRow.fromWords(self.rows_out.slice(u32)[at..][0..row_words], first, k);
+        }
+        lane.fill = null;
+        return true;
+    }
+
+    /// Save interrupted prefix between prefill_step calls on cancel; no-op on unknown lane or null fill.
+    fn cancelPrefillFn(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
+        const self = of(ptr);
+        const lane = self.lanes.getPtr(s) orelse return;
+        const cur = lane.fill orelse return;
+        const e = self.e;
+        e.bind(lane.seq);
+        if (e.pos == cur.next and e.prev_keep == 0 and (self.head == null or self.head.?.pos == cur.next) and e.pos > cur.from) {
+            s.keepInterruptedPrefill(@intCast(e.pos));
+        }
+        lane.fill = null;
     }
 
     /// A stream's prompt rows as the engine reads them back, in prompt order.
@@ -400,6 +543,7 @@ pub const Cuda = struct {
     fn firstFn(ptr: *anyopaque, s: *lanes.Stream, position: u64) anyerror!u64 {
         const self = of(ptr);
         if (position != s.prompt_len) return error.PositionMismatch;
+        if (self.lanes.getPtr(s)) |l| if (l.first_handle) |h| return h;
         return self.next - 1;
     }
 
@@ -599,4 +743,19 @@ test "zero grant: Nemotron CUDA preserves later drafts through a long shared ski
     b.mtp_drafts = null;
     b.mtp_confidence = null;
     try lanes.shared_draft_check.check(b.facts(), false);
+}
+
+test "TF_NEMOTRON_PREFILL_STEP vtable switch toggles prefill_step, cancel_prefill and reports_fill" {
+    var b: Cuda = undefined;
+    b.prefill_step_enabled = false;
+    const plain_be = b.backend();
+    try std.testing.expect(plain_be.vtable.prefill_step == null);
+    try std.testing.expect(plain_be.vtable.cancel_prefill == null);
+    try std.testing.expect(!plain_be.vtable.reports_fill);
+
+    b.prefill_step_enabled = true;
+    const step_be = b.backend();
+    try std.testing.expect(step_be.vtable.prefill_step != null);
+    try std.testing.expect(step_be.vtable.cancel_prefill != null);
+    try std.testing.expect(step_be.vtable.reports_fill);
 }

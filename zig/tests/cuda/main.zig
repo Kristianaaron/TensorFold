@@ -21,6 +21,7 @@ const shared_graphs_tests = @import("nemotron/shared_graphs.zig");
 const tree_accept = @import("tree_accept.zig");
 const resume_tests = @import("resume_tests.zig");
 const prompt_cuts = @import("prompt_cuts.zig");
+const prefill_digest = @import("nemotron/prefill_digest.zig");
 const shared_fork = @import("shared_fork.zig");
 const chunk_costs = @import("chunk_costs.zig");
 const grouped_tests = @import("grouped_tests.zig");
@@ -199,6 +200,7 @@ const usage =
     \\  fn-pocket [reps]                  Pocket kernels against the row reference
     \\  fn-back                  All component gradient cases
     \\  window-profile MODEL WIDTHS IDS_FILE   a decode window's GPU ms by kernel class (WIDTHS like 1,4,16), beside its graph
+    \\  prefill-digest MODEL IDS_FILE OUT   Nemotron prefill state digests and greedy and sampled decode tokens at prompt cuts
     \\  shared-profile MODEL N IDS_FILE         Nemotron shared rounds at N streams, eager time and per-class CUDA event marks
     \\  exl3-relu2-bench MODEL LAYER            time EXL3 ReLU2 routed experts for synthetic rows and touched expert counts
     \\  shared-graphs MODEL IDS_FILE   shared windows against eager output and state across stream counts
@@ -489,6 +491,7 @@ fn run(gpu: check.Gpu, cmd: []const u8, rest: []const [:0]const u8) !void {
     if (std.mem.eql(u8, cmd, "resume")) return resume_tests.run(gpu, try arg(rest, 0), try arg(rest, 1));
     if (std.mem.eql(u8, cmd, "marks")) return resume_tests.insideChunks(gpu, try arg(rest, 0), try arg(rest, 1), try arg(rest, 2), try arg(rest, 3));
     if (std.mem.eql(u8, cmd, "prompt-cuts")) return prompt_cuts.run(gpu, try arg(rest, 0), try arg(rest, 1));
+    if (std.mem.eql(u8, cmd, "prefill-digest")) return prefill_digest.run(gpu, try arg(rest, 0), try arg(rest, 1), try arg(rest, 2));
     if (std.mem.eql(u8, cmd, "prompt-segments")) return prompt_cuts.segments(gpu, try arg(rest, 0), try arg(rest, 1));
     if (std.mem.eql(u8, cmd, "cached-plans-tp2")) return @import("shared_plans.zig").tp2(gpu, try arg(rest, 0), try arg(rest, 1));
     if (std.mem.eql(u8, cmd, "shared-fork")) return shared_fork.run(gpu, try arg(rest, 0));

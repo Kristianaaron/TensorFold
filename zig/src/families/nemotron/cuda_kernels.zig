@@ -64,6 +64,8 @@ pub const Kernels = struct {
     add_row: cuda.Function,
     add_bf16: cuda.Function,
     splice_rows: cuda.Function, // an image prompt's rows take the vision tower's features (Bolt)
+    shared_scatter: cuda.Function, // batched shared-window H2D scatter (infer-kj-e16-hostgap)
+    shared_gather: cuda.Function, // batched shared-window D2H gather (infer-kj-e16-hostgap)
     draws: cuda.sample.Draws, // sample.cu: the keyed draws and logprob rows
     grammar_mask: cuda.Function, // structured output: disallowed tokens -inf before the draw
     torch: torch_ops.Functions,
@@ -102,6 +104,8 @@ pub const Kernels = struct {
         k.add_row = try k.mods[7].function("tf_add_row");
         k.add_bf16 = try k.mods[7].function("tf_add_bf16");
         k.splice_rows = try k.mods[7].function("tf_splice_rows");
+        k.shared_scatter = try k.mods[7].function("tf_nemo_shared_scatter");
+        k.shared_gather = try k.mods[7].function("tf_nemo_shared_gather");
         k.torch = try torch_ops.Functions.resolve(k.mods[8..14]);
         k.draws = try cuda.sample.Draws.resolve(k.mods[14]);
         k.glue = try glue.Fns.resolve(k.mods[16..20]);
@@ -462,6 +466,22 @@ pub const Ops = struct {
         var a: cuda.Args = .{};
         for ([_]u64{ sampled, ids, meta, history }) |v| a.add(v);
         try o.go(o.k.serial_feed, .{ 1, 1, 1 }, 1, 0, &a);
+    }
+
+    /// Scatter staged meta and ids for `nparts` shared streams in one launch (infer-kj-e16-hostgap).
+    pub fn sharedScatter(o: Ops, staged: u64, meta_ptrs: u64, id_ptrs: u64, id_lens: u64, nparts: usize, slot_words: usize, pin_meta: usize, pin_ids: usize) !void {
+        var a: cuda.Args = .{};
+        for ([_]u64{ staged, meta_ptrs, id_ptrs, id_lens }) |v| a.add(v);
+        for ([_]usize{ nparts, slot_words, pin_meta, pin_ids }) |v| a.add(int(v));
+        try o.go(o.k.shared_scatter, .{ nparts, 1, 1 }, 64, 0, &a);
+    }
+
+    /// Gather sampled ids for `nparts` shared streams into one contiguous staging buffer (infer-kj-e16-hostgap).
+    pub fn sharedGather(o: Ops, staged: u64, sampled_ptrs: u64, row_counts: u64, nparts: usize, slot_words: usize, pin_sampled: usize) !void {
+        var a: cuda.Args = .{};
+        for ([_]u64{ staged, sampled_ptrs, row_counts }) |v| a.add(v);
+        for ([_]usize{ nparts, slot_words, pin_sampled }) |v| a.add(int(v));
+        try o.go(o.k.shared_gather, .{ nparts, 1, 1 }, 64, 0, &a);
     }
 };
 

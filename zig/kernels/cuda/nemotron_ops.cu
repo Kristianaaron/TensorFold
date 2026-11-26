@@ -308,3 +308,44 @@ extern "C" __global__ void tf_splice_rows(__nv_bfloat16* __restrict__ H, const _
     if (s < 0) return;
     for (int i = threadIdx.x; i < D; i += blockDim.x) H[r * D + i] = F[static_cast<int64_t>(s) * D + i];
 }
+
+// Batched shared-window upload scatter (infer-kj-e16-hostgap): one block per stream part copies staged meta[0..4] and ids[0..len].
+extern "C" __global__ void __launch_bounds__(64) tf_nemo_shared_scatter(
+    const uint32_t* __restrict__ staged,
+    const uint64_t* __restrict__ meta_ptrs,
+    const uint64_t* __restrict__ id_ptrs,
+    const uint32_t* __restrict__ id_lens,
+    int nparts,
+    int slot_words,
+    int pin_meta,
+    int pin_ids) {
+    const int k = blockIdx.x;
+    if (k >= nparts) return;
+    const uint32_t* slot = staged + static_cast<size_t>(k) * slot_words;
+    const int tid = threadIdx.x;
+    if (tid < 4) {
+        reinterpret_cast<uint32_t*>(meta_ptrs[k])[tid] = slot[pin_meta + tid];
+    }
+    const int n_ids = static_cast<int>(id_lens[k]);
+    for (int i = tid; i < n_ids; i += blockDim.x) {
+        reinterpret_cast<uint32_t*>(id_ptrs[k])[i] = slot[pin_ids + i];
+    }
+}
+
+// Batched shared-window download gather (infer-kj-e16-hostgap): one block per stream part copies sampled[0..rows] into staged.
+extern "C" __global__ void __launch_bounds__(64) tf_nemo_shared_gather(
+    uint32_t* __restrict__ staged,
+    const uint64_t* __restrict__ sampled_ptrs,
+    const uint32_t* __restrict__ row_counts,
+    int nparts,
+    int slot_words,
+    int pin_sampled) {
+    const int k = blockIdx.x;
+    if (k >= nparts) return;
+    uint32_t* dst = staged + static_cast<size_t>(k) * slot_words + pin_sampled;
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(sampled_ptrs[k]);
+    const int n_rows = static_cast<int>(row_counts[k]);
+    for (int i = threadIdx.x; i < n_rows; i += blockDim.x) {
+        dst[i] = src[i];
+    }
+}

@@ -70,7 +70,7 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
 }
 
 // Program (expert u, n block, split, member tile): 16 members times W_q over the split's K range, summed in warp order.
-template <int CB, int NT, int W, int LOAD>
+template <int CB, int NT, int W, int LOAD, bool COMPACT = false>
 __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nblock, int zz) {
     if (u >= a.ucount[0]) return;
     const int MT = (a.maxm + 15) / 16;
@@ -87,6 +87,7 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
     const int NTILES = a.ns > 0 ? a.ns : (a.n >> 4); // row stride of the trellis, in tiles
 
     __shared__ int rows_sh[16];
+    __shared__ int mcnt_sh;
     if (threadIdx.x < 16) {
         const int m = mtile * 16 + threadIdx.x;
         const int count = a.standard ? a.uids[3 * u + 2] : a.maxm;
@@ -96,6 +97,14 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
     }
     __syncthreads();
     if (rows_sh[0] < 0) return; // members come first, so this tile is empty
+    if constexpr (COMPACT) {
+        if (threadIdx.x == 0) {
+            int mc = 0;
+            while (mc < 16 && rows_sh[mc] >= 0) ++mc;
+            mcnt_sh = mc;
+        }
+        __syncthreads();
+    }
     const int r0 = rows_sh[g], r1 = rows_sh[g + 8];
     const half* x0 = X + (size_t)(r0 < 0 ? 0 : r0) * a.k + 2 * t;
     const half* x1 = X + (size_t)(r1 < 0 ? 0 : r1) * a.k + 2 * t;
@@ -142,13 +151,25 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int col = i * 16 + h * 8 + 2 * t;
-            red[warp][g][col] = acc[i][h][0];
-            red[warp][g][col + 1] = acc[i][h][1];
-            red[warp][g + 8][col] = acc[i][h][2];
-            red[warp][g + 8][col + 1] = acc[i][h][3];
+            if constexpr (COMPACT) {
+                if (r0 >= 0) {
+                    red[warp][g][col] = acc[i][h][0];
+                    red[warp][g][col + 1] = acc[i][h][1];
+                }
+                if (r1 >= 0) {
+                    red[warp][g + 8][col] = acc[i][h][2];
+                    red[warp][g + 8][col + 1] = acc[i][h][3];
+                }
+            } else {
+                red[warp][g][col] = acc[i][h][0];
+                red[warp][g][col + 1] = acc[i][h][1];
+                red[warp][g + 8][col] = acc[i][h][2];
+                red[warp][g + 8][col + 1] = acc[i][h][3];
+            }
         }
     __syncthreads();
-    for (int idx = threadIdx.x; idx < 16 * NT * 16; idx += W * 32) {
+    const int ep_limit = COMPACT ? (mcnt_sh * NT * 16) : (16 * NT * 16);
+    for (int idx = threadIdx.x; idx < ep_limit; idx += W * 32) {
         const int row = idx / (NT * 16), col = idx % (NT * 16);
         const int r = rows_sh[row];
         if (r < 0) continue;

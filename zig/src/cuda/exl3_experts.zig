@@ -111,7 +111,9 @@ pub const Experts = struct {
     mod: Module,
     group: Function,
     rot_in: Function,
-    grouped: [3]Function, // one per codebook
+    grouped: [3]Function, // one per codebook (NT=8)
+    grouped_nt4: [3]Function, // bit-identical 4-tile compact-epilogue variants (TF_NEMOTRON_EXL3_NT4)
+    nt4: bool = false,
     gateup: Function,
     down_combine: Function,
     prompt: prompt.Kernels = undefined,
@@ -125,6 +127,7 @@ pub const Experts = struct {
             .group = undefined,
             .rot_in = undefined,
             .grouped = undefined,
+            .grouped_nt4 = undefined,
             .gateup = undefined,
             .down_combine = undefined,
         };
@@ -139,6 +142,11 @@ pub const Experts = struct {
             try e.mod.function("tf_exl3_grouped_0"),
             try e.mod.function("tf_exl3_grouped_1"),
             try e.mod.function("tf_exl3_grouped_2"),
+        };
+        e.grouped_nt4 = .{
+            try e.mod.function("tf_exl3_grouped_nt4_0"),
+            try e.mod.function("tf_exl3_grouped_nt4_1"),
+            try e.mod.function("tf_exl3_grouped_nt4_2"),
         };
         e.gateup = try e.mod.function("tf_exl3_gateup_epilogue");
         e.down_combine = try e.mod.function("tf_exl3_down_combine");
@@ -222,7 +230,11 @@ pub const Experts = struct {
         g.add(i32d(l.gu_stride));
         g.add(@as(i32, 0));
         g.add(@as(i32, -1));
-        try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(w / 128), .z = @intCast(mats * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
+        const cb_idx = @backingInt(l.codebook);
+        const use_nt4_gu = e.nt4 and (w % 64 == 0);
+        const gu_fn = if (use_nt4_gu) e.grouped_nt4[cb_idx] else e.grouped[cb_idx];
+        const gu_ny: usize = if (use_nt4_gu) w / 64 else w / 128;
+        try launch_.launch(gu_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(gu_ny), .z = @intCast(mats * g_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &g);
 
         var ep: launch_.Args = .{};
         ep.add(sc.z);
@@ -261,7 +273,10 @@ pub const Experts = struct {
         dn.add(@as(i32, 0));
         dn.add(@as(i32, 0));
         dn.add(@as(i32, -1));
-        try launch_.launch(e.grouped[@backingInt(l.codebook)], .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(d / 128), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
+        const use_nt4_dn = e.nt4 and (d % 64 == 0);
+        const dn_fn = if (use_nt4_dn) e.grouped_nt4[cb_idx] else e.grouped[cb_idx];
+        const dn_ny: usize = if (use_nt4_dn) d / 64 else d / 128;
+        try launch_.launch(dn_fn, .{ .grid = .{ .x = @intCast(maxu), .y = @intCast(dn_ny), .z = @intCast(d_sk * mt) }, .block = .{ .x = 128, .y = 1, .z = 1 } }, s, &dn);
 
         var cb: launch_.Args = .{};
         cb.add(sc.z);
